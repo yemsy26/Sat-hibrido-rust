@@ -612,11 +612,102 @@ fn place_rows(
     if columns.is_empty() || !distinct || rows.iter().any(|&variable| placed[variable as usize]) {
         return;
     }
-    columns.sort_unstable_by_key(|&variable| {
+    let has_row_excl = |variable: u32| -> bool {
         let mut exclusion = [(variable << 1) | 1, (apply(first, variable) << 1) | 1];
         exclusion.sort_unstable();
-        (!graph.contains(&exclusion), variable)
-    });
+        graph.contains(&exclusion)
+    };
+    // Si las columnas participan en exclusiones binarias mutuas (~u v ~v, como aristas de un
+    // grafo en coloreado/asignación), ordenar primero un clique voraz de tamaño <= filas y luego
+    // por conectividad con el clique y grado: las cadenas lex-leader fijan todos los colores del
+    // clique en nivel 0 por propagación unitaria, sin cambiar la validez ni la prueba VeriPB.
+    let mut col_idx = vec![u32::MAX; graph.ids.len()];
+    for (idx, &variable) in columns.iter().enumerate() {
+        col_idx[variable as usize] = idx as u32;
+    }
+    let ncols = columns.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+    let mut has_conflicts = false;
+    for (u_idx, &u_var) in columns.iter().enumerate() {
+        for &edge in graph.occurrences(u_var as usize) {
+            if edge & 1 == 0 {
+                continue;
+            }
+            let clause = graph.clause((edge >> 1) as usize);
+            if clause.len() != 2 || (clause[0] & 1 == 0) || (clause[1] & 1 == 0) {
+                continue;
+            }
+            let other = if (clause[0] >> 1) == u_var { clause[1] >> 1 } else { clause[0] >> 1 };
+            let v_idx = col_idx[other as usize];
+            if v_idx != u32::MAX && v_idx as usize != u_idx {
+                adj[u_idx].push(v_idx as usize);
+                has_conflicts = true;
+            }
+        }
+        adj[u_idx].sort_unstable();
+        adj[u_idx].dedup();
+    }
+    if has_conflicts {
+        let max_clique = members.len() + 1;
+        let mut by_deg: Vec<usize> = (0..ncols).collect();
+        by_deg.sort_unstable_by(|&a, &b| {
+            adj[b].len().cmp(&adj[a].len())
+                .then_with(|| has_row_excl(columns[b]).cmp(&has_row_excl(columns[a])))
+                .then_with(|| columns[a].cmp(&columns[b]))
+        });
+        let mut best_clique: Vec<usize> = Vec::new();
+        let mut best_deg_sum: usize = 0;
+        for &start in by_deg.iter().take(ncols.min(12)) {
+            if adj[start].len() + 1 < best_clique.len() {
+                break;
+            }
+            let mut clique = vec![start];
+            let mut candidates: Vec<usize> = adj[start].clone();
+            while clique.len() < max_clique && !candidates.is_empty() {
+                candidates.sort_unstable_by(|&a, &b| {
+                    adj[b].len().cmp(&adj[a].len()).then_with(|| columns[a].cmp(&columns[b]))
+                });
+                let chosen = candidates[0];
+                clique.push(chosen);
+                candidates.retain(|&c| c != chosen && adj[chosen].binary_search(&c).is_ok());
+            }
+            let deg_sum: usize = clique.iter().map(|&u| adj[u].len()).sum();
+            if clique.len() > best_clique.len()
+                || (clique.len() == best_clique.len() && deg_sum > best_deg_sum)
+            {
+                best_clique = clique;
+                best_deg_sum = deg_sum;
+                if best_clique.len() == max_clique {
+                    break;
+                }
+            }
+        }
+        let mut in_clique = vec![false; ncols];
+        let mut clique_neighbors = vec![0usize; ncols];
+        for &u in &best_clique {
+            in_clique[u] = true;
+            for &nb in &adj[u] {
+                clique_neighbors[nb] += 1;
+            }
+        }
+        let mut rest: Vec<usize> = (0..ncols).filter(|&u| !in_clique[u]).collect();
+        rest.sort_unstable_by(|&a, &b| {
+            has_row_excl(columns[b]).cmp(&has_row_excl(columns[a]))
+                .then_with(|| clique_neighbors[b].cmp(&clique_neighbors[a]))
+                .then_with(|| adj[b].len().cmp(&adj[a].len()))
+                .then_with(|| columns[a].cmp(&columns[b]))
+        });
+        let mut ordered = Vec::with_capacity(ncols);
+        for &u in &best_clique {
+            ordered.push(columns[u]);
+        }
+        for u in rest {
+            ordered.push(columns[u]);
+        }
+        columns = ordered;
+    } else {
+        columns.sort_unstable_by_key(|&variable| (!has_row_excl(variable), variable));
+    }
     order.extend(&columns);
     for (_, involution) in members {
         order.extend(columns.iter().map(|&variable| apply(involution, variable)));

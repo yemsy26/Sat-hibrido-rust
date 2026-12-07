@@ -811,6 +811,15 @@ fn variable_of(literal: u32) -> usize {
     (literal >> 1) as usize
 }
 #[derive(Clone)]
+struct DomainGuide {
+    /// Grupo de dominio al que pertenece cada variable, o `NONE` si no pertenece a ninguno.
+    var_group: Vec<u32>,
+    /// Rangos CSR en `group_vars` para cada grupo de dominio (cláusulas ALO positivas disjuntas).
+    group_offsets: Vec<u32>,
+    group_vars: Vec<u32>,
+}
+
+#[derive(Clone)]
 struct State {
     arena: Vec<u32>,
     watches: Vec<Vec<Watcher>>,
@@ -819,6 +828,7 @@ struct State {
     levels: Vec<u32>,
     reasons: Vec<u32>,
     phases: Vec<u8>,
+    domains: Option<Arc<DomainGuide>>,
     // Fases del tramo más largo sin conflicto: `target` desde el último cambio de fases y
     // `best` desde el último regreso a ellas. El modo estable decide por `target`.
     target: Vec<u8>,
@@ -869,6 +879,7 @@ impl State {
             levels: vec![0; variables],
             reasons: vec![NO_REASON; variables],
             phases: vec![0; variables],
+            domains: None,
             target: vec![NO_PHASE; variables],
             best: vec![NO_PHASE; variables],
             target_assigned: 0,
@@ -1395,7 +1406,21 @@ impl State {
             variable
         };
         let target = if self.stable { self.target[variable as usize] } else { NO_PHASE };
-        let phase = if target == NO_PHASE { self.phases[variable as usize] } else { target };
+        let mut phase = if target == NO_PHASE { self.phases[variable as usize] } else { target };
+        if let Some(guide) = &self.domains {
+            let g = guide.var_group[variable as usize];
+            if g != NONE {
+                let start = guide.group_offsets[g as usize] as usize;
+                let end = guide.group_offsets[g as usize + 1] as usize;
+                let satisfied = guide.group_vars[start..end]
+                    .iter()
+                    .any(|&u| self.values[(u << 1) as usize] == 1);
+                if satisfied {
+                    // Evitar asignar un segundo valor en codificaciones sin AMO.
+                    phase = 1;
+                }
+            }
+        }
         Some((variable << 1) | u32::from(phase))
     }
     // El oráculo solo lee las unidades de la raíz y solo escribe fases:
@@ -1567,6 +1592,8 @@ fn prepare_formula(formula: &[Vec<i32>], oracle: Option<OracleConfig>) -> Option
     // Copia plana para el oráculo; las unidades le llegan después por el trail raíz.
     let mut walk_literals = Vec::new();
     let mut walk_offsets = vec![0_u32];
+    let mut neg_bin_deg = vec![0u32; variables.len()];
+    let mut pos_candidates: Vec<Vec<u32>> = Vec::new();
     for clause in formula {
         packed.clear();
         packed.extend(clause.iter().map(|&literal| {
@@ -1580,6 +1607,12 @@ fn prepare_formula(formula: &[Vec<i32>], oracle: Option<OracleConfig>) -> Option
         if packed.windows(2).any(|pair| pair[0] ^ 1 == pair[1]) {
             continue;
         }
+        if packed.len() == 2 && (packed[0] & 1 == 1) && (packed[1] & 1 == 1) {
+            neg_bin_deg[variable_of(packed[0])] += 1;
+            neg_bin_deg[variable_of(packed[1])] += 1;
+        } else if (3..=16).contains(&packed.len()) && packed.iter().all(|&lit| lit & 1 == 0) {
+            pos_candidates.push(packed.iter().map(|&lit| lit >> 1).collect());
+        }
         for &literal in &packed {
             state.scores[variable_of(literal)] += 1.0;
         }
@@ -1588,6 +1621,34 @@ fn prepare_formula(formula: &[Vec<i32>], oracle: Option<OracleConfig>) -> Option
             walk_literals.extend_from_slice(&packed);
             walk_offsets.push(u32::try_from(walk_literals.len())
                 .expect("Oracle arena exceeds 2^32 literals"));
+        }
+    }
+    // Detectar estructura de dominios disjuntos (coloreado / asignación) solo si cubre >= 25 % de variables.
+    if pos_candidates.len() >= 4 {
+        let mut var_group = vec![NONE; variables.len()];
+        let mut group_offsets = vec![0u32];
+        let mut group_vars = Vec::new();
+        let mut covered = 0usize;
+        for group in pos_candidates {
+            if group.iter().all(|&v| var_group[v as usize] == NONE && neg_bin_deg[v as usize] > 0) {
+                let gid = (group_offsets.len() - 1) as u32;
+                for &v in &group {
+                    var_group[v as usize] = gid;
+                    group_vars.push(v);
+                }
+                covered += group.len();
+                group_offsets.push(group_vars.len() as u32);
+            }
+        }
+        if group_offsets.len() - 1 >= 4 && covered * 4 >= variables.len() {
+            for &v in &group_vars {
+                state.scores[v as usize] += f64::from(neg_bin_deg[v as usize]);
+            }
+            state.domains = Some(Arc::new(DomainGuide {
+                var_group,
+                group_offsets,
+                group_vars,
+            }));
         }
     }
     if state.root_unsat {
