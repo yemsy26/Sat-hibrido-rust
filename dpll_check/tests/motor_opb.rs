@@ -324,3 +324,37 @@ fn lower_bound_is_never_above_brute_force_optimum_on_general_opb() {
         }
     }
 }
+
+#[test]
+fn opb_parse_errors_propagate_line_constraint_and_hint_in_json() {
+    let scratch = Scratch::new("opb_err_json");
+    let cases = [
+        (
+            "x0.opb",
+            "* comentario\n+1 x1 >= 1 ;\n+1 x0 >= 1 ;\n",
+            &["linea 3", "restriccion #2", "empiezan en x1"][..],
+        ),
+        (
+            "prod.opb",
+            "min: +1 x1 ;\n+1 x1*x2 >= 1 ;\n",
+            &["linea 2", "restriccion #1", "variable auxiliar"][..],
+        ),
+        (
+            "missing_semi.opb",
+            "+1 x1 >= 1 ;\n+2 x2 <= 1\n",
+            &["linea 2", "';'"][..],
+        ),
+    ];
+    for (name, content, expected) in cases {
+        let input = scratch.file(name, content);
+        let output = motor(&["solve", &input, "--no-verify", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{name}: esperado exit code 1");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.trim();
+        assert!(line.starts_with("{\"status\":\"ERROR\",\"error\":\""), "{name}: JSON invalido: {line}");
+        assert!(line.ends_with("\"}"), "{name}: JSON mal cerrado: {line}");
+        for needle in expected {
+            assert!(line.contains(needle), "{name}: faltaba '{needle}' en {line}");
+        }
+    }
+}

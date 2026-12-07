@@ -23,61 +23,224 @@ pub struct Problem {
     pub constraints: Vec<Constraint>,
 }
 
-fn parse_terms(tokens: &[&str], variables: &mut u32) -> Result<Vec<(i64, i32)>, String> {
+fn format_ctx(line: usize, section: &str, message: &str, hint: &str) -> String {
+    format!("linea {line} ({section}): {message}. Sugerencia: {hint}")
+}
+
+fn parse_terms(tokens: &[(&str, usize)], section: &str, variables: &mut u32) -> Result<Vec<(i64, i32)>, String> {
     let mut terms = Vec::new();
-    let mut coefficient: Option<i64> = None;
-    for &token in tokens {
+    let mut coefficient: Option<(i64, usize)> = None;
+    for &(token, line) in tokens {
+        // Detectar productos escritos con '*' (ej. `x1*x2`, `2*x1`, `*`).
+        if token == "*" || token.contains('*') {
+            if let Some((left, right)) = token.split_once('*') {
+                let right_var = right.strip_prefix('~').unwrap_or(right).starts_with('x');
+                if left.parse::<i64>().is_ok() && right_var {
+                    return Err(format_ctx(
+                        line,
+                        section,
+                        &format!("sintaxis con '*' no admitida en '{token}'"),
+                        &format!("separa coeficiente y variable con un espacio (ej. '{left} {right}' en lugar de '{token}')"),
+                    ));
+                }
+            }
+            return Err(format_ctx(
+                line,
+                section,
+                &format!("producto no lineal '{token}'"),
+                "no hay productos en OPB: crea una variable auxiliar z para linealizarlo (ej. z <= x1, z <= x2, x1 + x2 - z <= 1)",
+            ));
+        }
         let (negated, name) = token.strip_prefix('~').map_or((false, token), |rest| (true, rest));
-        if let Some(id) = name.strip_prefix('x') {
-            let id: i32 = id.parse().ok().filter(|&id| id > 0).ok_or(format!("Variable no valida: {token}"))?;
+        if let Some(id_str) = name.strip_prefix('x') {
+            let id: i32 = match id_str.parse::<i32>() {
+                Ok(id) if id > 0 => id,
+                Ok(_) => {
+                    return Err(format_ctx(
+                        line,
+                        section,
+                        &format!("variable no valida '{token}'"),
+                        "las variables empiezan en x1 (no existe x0 ni indices <= 0)",
+                    ));
+                }
+                Err(_) => {
+                    return Err(format_ctx(
+                        line,
+                        section,
+                        &format!("variable no valida '{token}'"),
+                        "usa variables de la forma x1, x2, ... (o ~x1 para negada)",
+                    ));
+                }
+            };
             *variables = (*variables).max(id as u32);
             let literal = if negated { -id } else { id };
             // En este formato, dos variables seguidas son un producto, no una suma.
-            let coefficient = coefficient.take().ok_or(format!("Termino no lineal o sin coeficiente en {token}"))?;
-            terms.push((coefficient, literal));
+            let Some((coeff, _)) = coefficient.take() else {
+                if terms.is_empty() {
+                    return Err(format_ctx(
+                        line,
+                        section,
+                        &format!("falta coeficiente antes de '{token}'"),
+                        &format!("escribe el coeficiente explicito separado por espacio (ej. '+1 {token}')"),
+                    ));
+                }
+                return Err(format_ctx(
+                    line,
+                    section,
+                    &format!("termino no lineal o sin coeficiente en '{token}'"),
+                    &format!("no hay productos: crea una variable auxiliar o escribe el coeficiente explicito antes de '{token}' (ej. '+1 {token}')"),
+                ));
+            };
+            terms.push((coeff, literal));
         } else {
             if coefficient.is_some() {
-                return Err(format!("Coeficiente sin variable antes de {token}"));
+                return Err(format_ctx(
+                    line,
+                    section,
+                    &format!("coeficiente sin variable antes de '{token}'"),
+                    "cada coeficiente debe ir seguido de una variable (ej. '+1 x1')",
+                ));
             }
-            coefficient = Some(token.parse().map_err(|_| format!("Coeficiente no valido: {token}"))?);
+            let parsed = token.parse::<i64>().map_err(|_| {
+                if token.parse::<f64>().is_ok() {
+                    format_ctx(
+                        line,
+                        section,
+                        &format!("coeficiente decimal no admitido '{token}'"),
+                        "OPB solo admite coeficientes enteros; multiplica toda la declaracion por un factor comun",
+                    )
+                } else {
+                    format_ctx(
+                        line,
+                        section,
+                        &format!("coeficiente no valido '{token}'"),
+                        "usa enteros con signo opcional separados por espacio (ej. '+3 x1 -2 ~x2')",
+                    )
+                }
+            })?;
+            coefficient = Some((parsed, line));
         }
     }
-    if coefficient.is_some() {
-        return Err("Coeficiente sin variable al final de un termino".into());
+    if let Some((_, line)) = coefficient {
+        return Err(format_ctx(
+            line,
+            section,
+            "coeficiente sin variable al final de los terminos",
+            "añade la variable correspondiente (ej. 'x1') o mueve el numero al lado derecho de '>=', '<=' o '='",
+        ));
     }
     Ok(terms)
 }
 
 pub fn parse(text: &str) -> Result<Problem, String> {
     let mut problem = Problem::default();
-    let body: String = text.lines().filter(|line| !line.trim_start().starts_with('*')).collect::<Vec<_>>().join(" ");
-    let mut statements: Vec<&str> = body.split(';').collect();
-    if !statements.pop().unwrap_or("").trim().is_empty() {
-        return Err("La ultima restriccion no termina en ;".into());
-    }
-    for statement in statements {
-        let statement = statement.trim();
-        if statement.is_empty() {
+    let mut statements: Vec<Vec<(&str, usize)>> = Vec::new();
+    let mut current: Vec<(&str, usize)> = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.trim_start().starts_with('*') {
             continue;
         }
-        if let Some(objective) = statement.strip_prefix("min:") {
-            let tokens: Vec<&str> = objective.split_whitespace().collect();
-            if problem.objective.is_some() {
-                return Err("Mas de un objetivo".into());
+        let mut rest = raw_line;
+        while let Some((before, after)) = rest.split_once(';') {
+            for tok in before.split_whitespace() {
+                current.push((tok, line_no));
             }
-            problem.objective = Some(parse_terms(&tokens, &mut problem.variables)?);
+            if !current.is_empty() {
+                statements.push(std::mem::take(&mut current));
+            }
+            rest = after;
+        }
+        for tok in rest.split_whitespace() {
+            current.push((tok, line_no));
+        }
+    }
+    if !current.is_empty() {
+        let last_line = current.last().unwrap().1;
+        let section = if current[0].0.starts_with("min:") || current[0].0.starts_with("max:") {
+            "objetivo".to_string()
+        } else {
+            "ultima restriccion".to_string()
+        };
+        return Err(format_ctx(
+            last_line,
+            &section,
+            "la declaracion no termina en ';'",
+            "termina cada objetivo y cada restriccion con ';'",
+        ));
+    }
+
+    let mut constraint_no = 0usize;
+    for stmt in statements {
+        let (first_tok, first_line) = stmt[0];
+        if first_tok == "max:" || first_tok.starts_with("max:") {
+            return Err(format_ctx(
+                first_line,
+                "objetivo",
+                "objetivo 'max:' no admitido",
+                "usa 'min:' negando los signos de todos los coeficientes del objetivo",
+            ));
+        }
+        if let Some(after_min) = first_tok.strip_prefix("min:") {
+            if problem.objective.is_some() {
+                return Err(format_ctx(
+                    first_line,
+                    "objetivo min:",
+                    "mas de un objetivo 'min:'",
+                    "deja una sola declaracion 'min:' en el archivo",
+                ));
+            }
+            let mut obj_tokens: Vec<(&str, usize)> = Vec::with_capacity(stmt.len());
+            if !after_min.is_empty() {
+                obj_tokens.push((after_min, first_line));
+            }
+            obj_tokens.extend_from_slice(&stmt[1..]);
+            problem.objective = Some(parse_terms(&obj_tokens, "objetivo min:", &mut problem.variables)?);
             continue;
         }
-        let tokens: Vec<&str> = statement.split_whitespace().collect();
-        let [left @ .., relation, degree] = tokens.as_slice() else {
-            return Err(format!("Restriccion no valida: {statement}"));
+
+        constraint_no += 1;
+        let section = format!("restriccion #{constraint_no}");
+        let [left @ .., (relation, rel_line), (degree_str, deg_line)] = stmt.as_slice() else {
+            return Err(format_ctx(
+                first_line,
+                &section,
+                "restriccion incompleta",
+                "usa el formato '<coef> x<i> ... >=|<=|= <entero> ;'",
+            ));
         };
-        let degree: i64 = degree.parse().map_err(|_| format!("Termino independiente no valido: {degree}"))?;
-        let terms = parse_terms(left, &mut problem.variables)?;
+        let degree: i64 = degree_str.parse().map_err(|_| {
+            format_ctx(
+                *deg_line,
+                &section,
+                &format!("termino independiente no valido '{degree_str}'"),
+                "el lado derecho debe ser un numero entero (ej. '>= 2 ;')",
+            )
+        })?;
+        let terms = parse_terms(left, &section, &mut problem.variables)?;
         let flip = |terms: &[(i64, i32)]| -> Result<Vec<(i64, i32)>, String> {
-            terms.iter().map(|&(a, l)| a.checked_neg().map(|a| (a, l)).ok_or("Coeficiente fuera de rango".to_string())).collect()
+            terms
+                .iter()
+                .map(|&(a, l)| {
+                    a.checked_neg().map(|a| (a, l)).ok_or_else(|| {
+                        format_ctx(
+                            first_line,
+                            &section,
+                            "coeficiente fuera de rango al negar (i64::MIN)",
+                            "reduce la escala de los coeficientes para que quepan en i64 con signo",
+                        )
+                    })
+                })
+                .collect()
         };
-        let negative = degree.checked_neg().ok_or("Termino independiente fuera de rango")?;
+        let negative = degree.checked_neg().ok_or_else(|| {
+            format_ctx(
+                *deg_line,
+                &section,
+                "termino independiente fuera de rango al negar (i64::MIN)",
+                "reduce la escala del termino independiente",
+            )
+        })?;
         match *relation {
             ">=" => problem.constraints.push(Constraint { terms, degree }),
             "<=" => problem.constraints.push(Constraint { terms: flip(&terms)?, degree: negative }),
@@ -86,7 +249,38 @@ pub fn parse(text: &str) -> Result<Problem, String> {
                 problem.constraints.push(Constraint { terms: terms.clone(), degree });
                 problem.constraints.push(Constraint { terms: flip(&terms)?, degree: negative });
             }
-            other => return Err(format!("Relacion no valida: {other}. Solo >=, <= y = sobre terminos lineales")),
+            ">" => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    "relacion estricta '>' no admitida",
+                    &format!("en enteros usa '>=' sumando 1 al lado derecho (ej. '>= {} ;')", degree.saturating_add(1)),
+                ));
+            }
+            "<" => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    "relacion estricta '<' no admitida",
+                    &format!("en enteros usa '<=' restando 1 al lado derecho (ej. '<= {} ;')", degree.saturating_sub(1)),
+                ));
+            }
+            "==" => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    "relacion '==' no admitida",
+                    "en OPB la igualdad se escribe con un solo '='",
+                ));
+            }
+            other => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    &format!("relacion no valida '{other}'"),
+                    "usa unicamente '>=', '<=' o '=' sobre terminos lineales",
+                ));
+            }
         }
     }
     Ok(problem)
@@ -466,9 +660,46 @@ mod tests {
 
     #[test]
     fn malformed_input_is_rejected() {
-        for text in ["+1 x1 >= 1", "+1 x1 x2 >= 1 ;", "x1 >= 1 ;", "+1 >= 1 ;", "+1 x0 >= 1 ;", "+1 x1 > 1 ;", "min: +1 x1 ; min: +1 x2 ;", "+1 x1 >= a ;"] {
+        for text in ["+1 x1 >= 1", "+1 x1 x2 >= 1 ;", "x1 >= 1 ;", "+1 >= 1 ;", "+1 x0 >= 1 ;", "+1 x1 > 1 ;", "min: +1 x1 ; min: +1 x2 ;", "+1 x1 >= a ;", "+1 x1*x2 >= 1 ;", "max: +1 x1 ;"] {
             assert!(parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn parse_errors_include_line_constraint_and_actionable_hints() {
+        // x0 en la linea 3, restriccion #2 (linea 1 comentario, linea 2 restriccion #1).
+        let err_x0 = parse("* cabecera\n+1 x1 >= 1 ;\n+1 x0 >= 1 ;\n").unwrap_err();
+        assert!(err_x0.contains("linea 3"), "{err_x0}");
+        assert!(err_x0.contains("restriccion #2"), "{err_x0}");
+        assert!(err_x0.contains("empiezan en x1"), "{err_x0}");
+
+        // Producto no lineal x1*x2 en la linea 2, restriccion #1.
+        let err_prod = parse("min: +1 x1 ;\n+1 x1*x2 >= 1 ;\n").unwrap_err();
+        assert!(err_prod.contains("linea 2"), "{err_prod}");
+        assert!(err_prod.contains("restriccion #1"), "{err_prod}");
+        assert!(err_prod.contains("variable auxiliar"), "{err_prod}");
+
+        // Coeficiente con '*' (2*x1).
+        let err_mul = parse("+1 x1 >= 1 ;\n2*x1 >= 1 ;\n").unwrap_err();
+        assert!(err_mul.contains("linea 2"), "{err_mul}");
+        assert!(err_mul.contains("restriccion #2"), "{err_mul}");
+        assert!(err_mul.contains("espacio"), "{err_mul}");
+
+        // Falta ';' en la linea 3.
+        let err_semi = parse("* c\n+1 x1 >= 1 ;\n+1 x2 >= 1\n").unwrap_err();
+        assert!(err_semi.contains("linea 3"), "{err_semi}");
+        assert!(err_semi.contains("';'"), "{err_semi}");
+
+        // Desigualdad estricta '>' en la linea 2.
+        let err_gt = parse("* c\n+1 x1 > 2 ;\n").unwrap_err();
+        assert!(err_gt.contains("linea 2"), "{err_gt}");
+        assert!(err_gt.contains("restriccion #1"), "{err_gt}");
+        assert!(err_gt.contains(">= 3"), "{err_gt}");
+
+        // Objetivo max: en la linea 2.
+        let err_max = parse("* c\nmax: +1 x1 ;\n").unwrap_err();
+        assert!(err_max.contains("linea 2"), "{err_max}");
+        assert!(err_max.contains("min:"), "{err_max}");
     }
 
     // La CNF con las variables de entrada fijadas tiene solucion exactamente cuando se cumple
