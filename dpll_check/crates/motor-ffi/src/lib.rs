@@ -160,6 +160,7 @@ fn set_option(options: &mut Options, name: &str, value: &str) -> Result<(), Stri
         "cnf" => options.cnf = Some(PathBuf::from(value)).filter(|_| !value.is_empty()),
         "proof_cap_gib" => options.proof_cap = Some(number()?.saturating_mul(1 << 30)),
         "progress_ms" => options.progress_interval = Some(number()?).filter(|&every| every != 0).map(Duration::from_millis),
+        "core" => options.core = switch()?,
         _ => return Err(format!("Opcion desconocida: {name}")),
     }
     Ok(())

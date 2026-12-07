@@ -358,3 +358,60 @@ fn opb_parse_errors_propagate_line_constraint_and_hint_in_json() {
         }
     }
 }
+
+fn parse_json_core(line: &str) -> Option<Vec<usize>> {
+    let rest = line.split_once("\"core\":")?.1.trim_start();
+    if rest.starts_with("null") {
+        return None;
+    }
+    let body = rest.strip_prefix('[')?.split_once(']')?.0;
+    if body.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    Some(body.split(',').map(|tok| tok.trim().parse::<usize>().unwrap()).collect())
+}
+
+#[test]
+fn unsat_opb_with_core_returns_minimal_inconsistent_subset() {
+    let scratch = Scratch::new("opb_core");
+    // 10 restricciones: solo 3 forman un conflicto real (x1+x2 >= 2 y x1+x2 <= 1, mas x3..x10 irrelevantes).
+    let constraints = [
+        "+1 x3 +1 x4 >= 1 ;",
+        "+1 x5 +1 x6 <= 2 ;",
+        "+1 x1 +1 x2 >= 2 ;",
+        "+1 x7 +1 x8 >= 1 ;",
+        "+1 x1 +1 x2 <= 1 ;",
+        "+1 x9 +1 x10 >= 1 ;",
+        "+1 x3 +1 x7 <= 2 ;",
+        "+1 x4 +1 x8 <= 2 ;",
+    ];
+    let text = constraints.join("\n") + "\n";
+    let input = scratch.file("unsat_core.opb", &text);
+
+    // Sin --core: core debe ser null.
+    let plain = motor(&["solve", &input, "--no-verify", "--json"]);
+    assert_eq!(plain.status.code(), Some(20));
+    let plain_json = String::from_utf8_lossy(&plain.stdout);
+    assert_eq!(parse_json_core(plain_json.trim()), None, "{plain_json}");
+
+    // Con --core: devuelve el subconjunto minimo {3, 5}.
+    let with_core = motor(&["solve", &input, "--no-verify", "--json", "--core"]);
+    assert_eq!(with_core.status.code(), Some(20));
+    let core_json = String::from_utf8_lossy(&with_core.stdout);
+    let core = parse_json_core(core_json.trim()).expect("esperado core no nulo");
+    assert!(!core.is_empty() && core.len() < constraints.len(), "core no reducido: {core:?}");
+    assert_eq!(core, vec![3, 5], "core inesperado: {core:?}");
+
+    // Verificar que el subconjunto devuelto es efectivamente UNSAT.
+    let subset_text: String = core.iter().map(|&idx| format!("{}\n", constraints[idx - 1])).collect();
+    let sub_input = scratch.file("sub.opb", &subset_text);
+    let sub_out = motor(&["solve", &sub_input, "--no-verify"]);
+    assert_eq!(sub_out.status.code(), Some(20), "el core devuelto no es UNSAT");
+
+    // En SAT/OPTIMUM con --core: core sigue siendo null y el comportamiento no cambia.
+    let sat_input = scratch.file("sat.opb", "min: +1 x1 +2 x2 ;\n+1 x1 +1 x2 >= 1 ;\n");
+    let sat_out = motor(&["solve", &sat_input, "--no-verify", "--json", "--core"]);
+    assert_eq!(sat_out.status.code(), Some(30));
+    let sat_json = String::from_utf8_lossy(&sat_out.stdout);
+    assert_eq!(parse_json_core(sat_json.trim()), None, "{sat_json}");
+}

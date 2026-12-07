@@ -64,6 +64,7 @@ int motor_load_opb(motor_solver *solver, const char *text);
  *   cnf F               en un OPB, conserva la ultima CNF traducida
  *   proof_cap_gib N     tope de la traza
  *   progress_ms N       cada cuanto llega el avance a motor_on_event; 0 solo al parar
+ *   core 0|1 (0)        si UNSAT, extrae subconjunto reducido de clausulas/restricciones en conflicto
  */
 int motor_set_option(motor_solver *solver, const char *name, const char *value);
 /* callback NULL deja de avisar. */

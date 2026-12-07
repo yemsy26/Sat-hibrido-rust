@@ -196,6 +196,37 @@ fn the_json_is_one_line_with_the_result() {
 }
 
 #[test]
+fn cnf_unsat_core_extracts_reduced_unsat_subset_when_requested() {
+    let clauses: Vec<Vec<i32>> = vec![
+        vec![10, 11],
+        vec![12, 13],
+        vec![1, 2],
+        vec![14, 15],
+        vec![-1, 2],
+        vec![16, 17],
+        vec![1, -2],
+        vec![-1, -2],
+        vec![18, 19],
+    ];
+    let problem = Problem::cnf(clauses.clone()).unwrap();
+
+    // Por defecto (core: false), unsat_core es None.
+    let plain = solve(&problem, &unchecked()).unwrap();
+    assert_eq!(plain.status, Status::Unsat);
+    assert_eq!(plain.unsat_core, None);
+
+    // Con core: true, extrae exactamente las 4 clausulas inconsistentes sobre x1, x2: {3, 5, 7, 8}.
+    let opts = Options { core: true, ..unchecked() };
+    let with_core = solve(&problem, &opts).unwrap();
+    assert_eq!(with_core.status, Status::Unsat);
+    let core = with_core.unsat_core.expect("esperado unsat_core");
+    assert_eq!(core, vec![3, 5, 7, 8]);
+    let sub: Vec<Vec<i32>> = core.iter().map(|&idx| clauses[idx - 1].clone()).collect();
+    let check = solve(&Problem::cnf(sub).unwrap(), &unchecked()).unwrap();
+    assert_eq!(check.status, Status::Unsat);
+}
+
+#[test]
 #[ignore = "requiere veripb"]
 fn a_formula_in_memory_comes_out_certified() {
     let problem = Problem::dimacs("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n").unwrap();

@@ -234,6 +234,9 @@ pub struct Options {
     pub progress_interval: Option<Duration>,
     /// Solo las capas de simetria y paridad, sin busqueda: el resultado es `Status::Unknown`.
     pub preprocess_only: bool,
+    /// Si es `true` y el problema resulta `Unsat`, extrae un subconjunto reducido de clausulas o
+    /// restricciones (indices 1-based) que sigue siendo insatisfacible (`Solution::unsat_core`).
+    pub core: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -242,7 +245,7 @@ impl Default for Options {
             workers: None, cubes: SwarmConfig::default().cubes_per_worker, share: true, symmetry: hybrid.symmetry,
             parity: hybrid.parity, congruence: hybrid.congruence, flips: hybrid.oracle.flips_per_variable, interval: hybrid.reignition_interval,
             seed: None, certify: true, proof: None, cnf: None, proof_cap: None, timeout: None, stop: None,
-            on_event: None, progress_interval: None, preprocess_only: false,
+            on_event: None, progress_interval: None, preprocess_only: false, core: false,
         }
     }
 }
@@ -316,6 +319,8 @@ pub struct Solution {
     pub cost: Option<i128>,
     /// Cota inferior dual garantizada del objetivo (en `Optimum` coincide con `cost`).
     pub lower_bound: Option<i128>,
+    /// Subconjunto reducido (indices 1-based) de clausulas/restricciones en conflicto si `Unsat` y `Options::core`.
+    pub unsat_core: Option<Vec<usize>>,
     /// El modelo se evaluo contra el problema.
     pub model_checked: bool,
     /// VeriPB acepto la prueba de UNSAT o de optimalidad.
@@ -364,10 +369,21 @@ impl Solution {
         };
         let proof = self.proof.as_ref().map_or("null".to_owned(), |path| json_string(&path.to_string_lossy()));
         let lower_bound = self.lower_bound.map_or_else(|| "null".to_owned(), |lb| lb.to_string());
+        let core = match &self.unsat_core {
+            Some(indices) => {
+                let mut buf = String::from("[");
+                for (i, id) in indices.iter().enumerate() {
+                    let _ = write!(buf, "{}{id}", if i == 0 { "" } else { "," });
+                }
+                buf.push(']');
+                buf
+            }
+            None => "null".to_owned(),
+        };
         let stats = &self.stats;
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{}}}}}",
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{}}}}}",
             self.model_checked, self.proof_checked, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
@@ -531,7 +547,7 @@ impl Context<'_> {
         stats.trace_lines = self.gauge.lines.load(Ordering::Relaxed);
         stats.trace_truncated = self.gauge.truncated.load(Ordering::Relaxed);
         Solution {
-            status, model: None, cost: None, lower_bound: None, model_checked: false, proof_checked: false, halt,
+            status, model: None, cost: None, lower_bound: None, unsat_core: None, model_checked: false, proof_checked: false, halt,
             proof: None, elapsed: self.started.elapsed(), stats,
         }
     }
@@ -754,6 +770,9 @@ fn run_cnf(
     let (Some(workspace), Some(trace)) = (&workspace, trace) else {
         let mut solution = context.finish(stats, Status::Unsat, None);
         solution.proof = options.proof.clone();
+        if options.core {
+            solution.unsat_core = Some(extract_cnf_core(formula, context));
+        }
         return Ok(solution);
     };
     let written = workspace.0.join("f.cnf");
@@ -773,7 +792,98 @@ fn run_cnf(
     if solution.proof_checked {
         solution.proof = options.proof.clone();
     }
+    if solution.status == Status::Unsat && options.core {
+        solution.unsat_core = Some(extract_cnf_core(formula, context));
+    }
     Ok(solution)
+}
+
+/// Minimización acotada (estilo ddmin / eliminación por bloques binarios) de un conjunto
+/// insatisfacible de índices 1-based. Invariante: el vector devuelto es siempre UNSAT, incluso
+/// si se agota el tiempo o el presupuesto de sondas (`MAX_CORE_PROBES`).
+fn minimize_unsat_core<F>(count: usize, context: &Context<'_>, mut is_unsat: F) -> Vec<usize>
+where
+    F: FnMut(&[usize]) -> bool,
+{
+    const MAX_CORE_PROBES: usize = 256;
+    if count <= 1 {
+        return (1..=count).collect();
+    }
+    let mut core: Vec<usize> = (1..=count).collect();
+    let mut chunks: usize = 2;
+    let mut probes: usize = 0;
+    while core.len() > 1 && chunks <= core.len() && probes < MAX_CORE_PROBES && !context.stopping() {
+        let mut reduced = false;
+        let len = core.len();
+        for b in 0..chunks {
+            if probes >= MAX_CORE_PROBES || context.stopping() {
+                break;
+            }
+            let start = b * len / chunks;
+            let end = (b + 1) * len / chunks;
+            if start >= end {
+                continue;
+            }
+            let mut candidate = Vec::with_capacity(len - (end - start));
+            candidate.extend_from_slice(&core[..start]);
+            candidate.extend_from_slice(&core[end..]);
+            probes += 1;
+            if is_unsat(&candidate) {
+                core = candidate;
+                chunks = (chunks - 1).max(2).min(core.len());
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced {
+            if chunks >= core.len() {
+                break;
+            }
+            chunks = (chunks * 2).min(core.len());
+        }
+    }
+    core
+}
+
+fn extract_cnf_core(formula: &Formula, context: &Context<'_>) -> Vec<usize> {
+    if let Some(pos) = formula.iter().position(Vec::is_empty) {
+        return vec![pos + 1];
+    }
+    let cfg = HybridConfig {
+        symmetry: false,
+        parity: context.options.parity,
+        congruence: false,
+        reignition_interval: 0,
+        ..context.config()
+    };
+    minimize_unsat_core(formula.len(), context, |subset| {
+        if context.stopping() {
+            return false;
+        }
+        let sub: Formula = subset.iter().map(|&idx| formula[idx - 1].clone()).collect();
+        let report = hybrid::solve_hybrid_observed(&sub, cfg, None, Some(context.progress));
+        !report.stopped && report.model.is_none()
+    })
+}
+
+fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> Vec<usize> {
+    minimize_unsat_core(problem.constraints.len(), context, |subset| {
+        if context.stopping() {
+            return false;
+        }
+        let sub = opb::Problem {
+            variables: problem.variables,
+            objective: None,
+            constraints: subset.iter().map(|&idx| problem.constraints[idx - 1].clone()).collect(),
+        };
+        let (outcome, _) = cutting_planes::solve_opb::<Vec<u8>>(
+            &sub,
+            None,
+            Some(&context.progress.stop),
+            None,
+        );
+        matches!(outcome, CpOutcome::Unsat)
+    })
 }
 
 // Juzga la traza desde fuera de la busqueda. `None`: VeriPB la acepta.
@@ -952,6 +1062,8 @@ fn run_pb_cutting_planes(
         solution.cost = objective.then_some(cost);
         solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
+    } else if status == Status::Unsat && options.core {
+        solution.unsat_core = Some(extract_opb_core(problem, context));
     }
     Ok(solution)
 }
@@ -1058,6 +1170,8 @@ fn run_pb(problem: &opb::Problem, file: Option<&Path>, context: &Context<'_>) ->
         solution.cost = objective.then_some(cost);
         solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
+    } else if status == Status::Unsat && options.core {
+        solution.unsat_core = Some(extract_opb_core(problem, context));
     }
     Ok(solution)
 }

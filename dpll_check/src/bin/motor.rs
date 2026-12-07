@@ -96,6 +96,7 @@ struct Options {
     recube: Option<hybrid::cdcl::RecubeConfig>,
     json: bool,
     cnf: Option<String>,
+    core: bool,
 }
 
 fn parse_options(arguments: &[String]) -> Result<Options, String> {
@@ -106,7 +107,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
         interval: defaults.reignition_interval, seed: None, verify: true, proof: None, cap: u64::MAX, model: None,
         deep_trail: None, hard_cube: None,
         preprocess_only: false, timeout: None, heartbeat: None, csv: None, use_gpu: false, recube: None,
-        json: false, cnf: None,
+        json: false, cnf: None, core: false,
     };
     let mut index = 0;
     let mut recube_split = None;
@@ -160,6 +161,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             "--use-gpu" => options.use_gpu = true,
             "--json" => options.json = true,
             "--cnf" => options.cnf = Some(value(flag)?),
+            "--core" => options.core = true,
             _ if flag.starts_with("--") => return Err(format!("Opcion desconocida: {flag}")),
             _ if options.input.is_empty() => options.input = flag.to_owned(),
             _ => return Err(format!("Sobra el argumento {flag}")),
@@ -499,6 +501,7 @@ fn run(options: Options) -> Result<i32, String> {
         timeout: options.timeout.map(|limit| Duration::from_secs(limit).saturating_sub(started.elapsed())),
         stop: None, on_event: Some(progress_printer(&options, Arc::clone(&progress))),
         progress_interval: options.heartbeat.map(Duration::from_secs), preprocess_only: options.preprocess_only,
+        core: options.core,
     };
     let solution = {
         let mut filter = match (conqueror.as_mut(), formula) {
@@ -589,6 +592,10 @@ fn run(options: Options) -> Result<i32, String> {
     });
     if let (Some(path), Some(line)) = (&options.model, &line) {
         std::fs::write(path, format!("{line}\n")).map_err(|error| format!("{path}: {error}"))?;
+    }
+    if let Some(core) = &solution.unsat_core {
+        let ids: Vec<String> = core.iter().map(usize::to_string).collect();
+        eprintln!("c core ({}): {}", core.len(), ids.join(" "));
     }
     if options.json {
         println!("{}", solution.to_json());
