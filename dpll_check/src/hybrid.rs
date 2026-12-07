@@ -347,7 +347,9 @@ pub fn solve_hybrid_observed(
         // La derivación de la contradicción ya cerró la traza con la cláusula vacía.
         (None, SolveStats { conflicts: 1, ..SolveStats::default() }, false)
     } else {
-        cdcl::solve_cdcl_observed(&prepared.formula, feedback, proof.as_deref_mut(), progress)
+        cdcl::solve_cdcl_observed_with_domain(
+            &prepared.formula, Some(formula), feedback, proof.as_deref_mut(), progress,
+        )
     };
     if let Some(proof) = proof.filter(|_| formula.iter().any(Vec::is_empty)) {
         proof.input_refuted();

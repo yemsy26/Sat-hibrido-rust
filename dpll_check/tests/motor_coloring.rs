@@ -39,7 +39,7 @@ impl Lcg {
     }
 }
 
-fn gen_planted_kcol(n: usize, k: usize, target_deg: f64, seed: u64) -> Vec<(usize, usize)> {
+fn gen_planted_kcol_with_colors(n: usize, k: usize, target_deg: f64, seed: u64) -> (Vec<(usize, usize)>, Vec<usize>) {
     let mut rng = Lcg(seed);
     let colors: Vec<usize> = (0..n).map(|_| (rng.next() % k as u64) as usize).collect();
     let p_cross = (target_deg / ((n - 1) as f64 * (k - 1) as f64 / k as f64)).min(0.95);
@@ -52,7 +52,11 @@ fn gen_planted_kcol(n: usize, k: usize, target_deg: f64, seed: u64) -> Vec<(usiz
             }
         }
     }
-    edges
+    (edges, colors)
+}
+
+fn gen_planted_kcol(n: usize, k: usize, target_deg: f64, seed: u64) -> Vec<(usize, usize)> {
+    gen_planted_kcol_with_colors(n, k, target_deg, seed).0
 }
 
 fn gen_er(n: usize, target_deg: f64, seed: u64) -> Vec<(usize, usize)> {
@@ -71,6 +75,16 @@ fn gen_er(n: usize, target_deg: f64, seed: u64) -> Vec<(usize, usize)> {
 }
 
 fn encode_coloring_cnf(n: usize, k: usize, edges: &[(usize, usize)], include_amo: bool) -> (String, Vec<Vec<i32>>) {
+    encode_coloring_cnf_with_fixed(n, k, edges, include_amo, &[])
+}
+
+fn encode_coloring_cnf_with_fixed(
+    n: usize,
+    k: usize,
+    edges: &[(usize, usize)],
+    include_amo: bool,
+    fixed: &[(usize, usize)],
+) -> (String, Vec<Vec<i32>>) {
     let var = |v: usize, c: usize| (v * k + c + 1) as i32;
     let mut clauses: Vec<Vec<i32>> = Vec::new();
     for v in 0..n {
@@ -89,6 +103,9 @@ fn encode_coloring_cnf(n: usize, k: usize, edges: &[(usize, usize)], include_amo
         for c in 0..k {
             clauses.push(vec![-var(u, c), -var(v, c)]);
         }
+    }
+    for &(v, c) in fixed {
+        clauses.push(vec![var(v, c)]);
     }
     let mut text = format!("p cnf {} {}\n", n * k, clauses.len());
     for cl in &clauses {
@@ -159,6 +176,46 @@ fn hard_five_coloring_sat_instances_solve_and_verify_models() {
 }
 
 #[test]
+fn hard_200_node_five_coloring_sat_variants_solve_and_verify_models() {
+    let scratch = Scratch::new("sat5_200");
+    // Mezcla de 200 nodos / 5 colores (1000 variables): plantados con AMO, sin AMO,
+    // horarios con preasignaciones (rompen simetria global) y ER cerca de transicion de fase.
+    let cases: [(&str, f64, u64, bool, bool, bool); 6] = [
+        ("pl200_amo_a.cnf", 12.6, 8001, true, false, true),
+        ("pl200_amo_b.cnf", 13.0, 8002, true, false, true),
+        ("pl200_amo_c.cnf", 13.4, 8003, true, false, true),
+        ("pl200_noamo.cnf", 13.0, 8004, false, false, true),
+        ("sched200_pre.cnf", 13.2, 8005, true, true, true),
+        ("er200_sat.cnf", 12.4, 8006, true, false, false),
+    ];
+    for (name, deg, seed, amo, with_fixed, planted) in cases {
+        let (edges, fixed) = if planted {
+            let (e, cols) = gen_planted_kcol_with_colors(200, 5, deg, seed);
+            let fix = if with_fixed {
+                (0..6).map(|v| (v, cols[v])).collect()
+            } else {
+                Vec::new()
+            };
+            (e, fix)
+        } else {
+            (gen_er(200, deg, seed), Vec::new())
+        };
+        let (cnf, clauses) = encode_coloring_cnf_with_fixed(200, 5, &edges, amo, &fixed);
+        let input = scratch.file(name, &cnf);
+        let model_path = scratch.path(&format!("{name}.modelo"));
+        let output = motor(&["solve", &input, "--no-verify", "--timeout", "5", "--model", &model_path]);
+        assert_eq!(
+            output.status.code(),
+            Some(10),
+            "{name} no dio SAT:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let model = parse_model_file(&model_path);
+        assert!(check_clauses(&clauses, &model), "{name}: modelo invalido");
+    }
+}
+
+#[test]
 fn five_coloring_unsat_k6_and_dense_er_refute_cleanly() {
     let scratch = Scratch::new("unsat5");
     // K6 con 5 colores: UNSAT trivial por principio del palomar / clique.
@@ -166,6 +223,21 @@ fn five_coloring_unsat_k6_and_dense_er_refute_cleanly() {
     let (k6_cnf, _) = encode_coloring_cnf(6, 5, &k6, true);
     let k6_path = scratch.file("k6.cnf", &k6_cnf);
     let out = motor(&["solve", &k6_path, "--no-verify", "--timeout", "5"]);
+    assert_eq!(out.status.code(), Some(20), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Grafo de 200 vertices con un K6 disperso incrustado: el clique exacto acotado lo refuta en nivel 0.
+    let mut er200 = gen_er(200, 12.6, 5010);
+    let k6_nodes = [17usize, 43, 88, 121, 155, 192];
+    for i in 0..k6_nodes.len() {
+        for j in (i + 1)..k6_nodes.len() {
+            er200.push((k6_nodes[i], k6_nodes[j]));
+        }
+    }
+    er200.sort_unstable();
+    er200.dedup();
+    let (er200_cnf, _) = encode_coloring_cnf(200, 5, &er200, true);
+    let er200_path = scratch.file("er200_k6.cnf", &er200_cnf);
+    let out = motor(&["solve", &er200_path, "--no-verify", "--timeout", "5"]);
     assert_eq!(out.status.code(), Some(20), "{}", String::from_utf8_lossy(&out.stderr));
 
     // Grafo ER denso de 85 vertices sin 5-coloreado.
@@ -192,6 +264,23 @@ fn five_coloring_unsat_instances_are_certified_by_veripb() {
     let (er_cnf, _) = encode_coloring_cnf(75, 5, &er_edges, true);
     let er_path = scratch.file("er75.cnf", &er_cnf);
     let out = motor(&["solve", &er_path, "--json", "--timeout", "10"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(20), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("\"proof_checked\":true"), "{stdout}");
+
+    // 200 nodos con K6 disperso incrustado certificado con VeriPB (prefijo minimo de simetria).
+    let mut er200 = gen_er(200, 12.6, 5010);
+    let k6_nodes = [17usize, 43, 88, 121, 155, 192];
+    for i in 0..k6_nodes.len() {
+        for j in (i + 1)..k6_nodes.len() {
+            er200.push((k6_nodes[i], k6_nodes[j]));
+        }
+    }
+    er200.sort_unstable();
+    er200.dedup();
+    let (er200_cnf, _) = encode_coloring_cnf(200, 5, &er200, true);
+    let er200_path = scratch.file("er200_k6.cnf", &er200_cnf);
+    let out = motor(&["solve", &er200_path, "--json", "--timeout", "10"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(20), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("\"proof_checked\":true"), "{stdout}");

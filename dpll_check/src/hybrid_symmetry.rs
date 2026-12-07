@@ -586,17 +586,64 @@ impl Orbits {
     }
 }
 
+const CLIQUE_SEARCH_BUDGET: usize = 8192;
+
+fn extend_clique(
+    adj: &[Vec<usize>],
+    max_clique: usize,
+    current: &mut Vec<usize>,
+    candidates: &[usize],
+    best: &mut Vec<usize>,
+    best_deg_sum: &mut usize,
+    budget: &mut usize,
+) {
+    if current.len() > best.len() {
+        *best = current.clone();
+        *best_deg_sum = current.iter().map(|&u| adj[u].len()).sum();
+        if best.len() >= max_clique {
+            return;
+        }
+    }
+    if *budget == 0 || current.len() + candidates.len() <= best.len() {
+        return;
+    }
+    *budget -= 1;
+    let mut next_cand = Vec::new();
+    for (idx, &u) in candidates.iter().enumerate() {
+        if best.len() >= max_clique || *budget == 0 {
+            break;
+        }
+        if current.len() + (candidates.len() - idx) <= best.len() {
+            break;
+        }
+        next_cand.clear();
+        for &v in &candidates[idx + 1..] {
+            if adj[u].binary_search(&v).is_ok() {
+                next_cand.push(v);
+            }
+        }
+        if current.len() + 1 + next_cand.len() <= best.len() {
+            continue;
+        }
+        current.push(u);
+        extend_clique(adj, max_clique, current, &next_cand, best, best_deg_sum, budget);
+        current.pop();
+    }
+}
+
 // Una familia de involuciones (v w1), (v w2), ... que solo comparten el bloque de v describe
 // filas intercambiables: bloque, g1(bloque), g2(bloque), ... Se colocan consecutivas en el
 // orden global, alineadas por columnas, y dentro de cada fila van primero las columnas
 // cuyo par ya excluye la fórmula, porque su conjunto lex-leader colapsa a una cláusula más
 // corta. El orden solo afecta a la fuerza de los predicados, nunca a su validez.
+// Devuelve cuántas columnas iniciales forman un clique con ALO+AMO completo (permite acortar
+// los eslabones vacuos tras romper cada generador en nivel 0).
 fn place_rows(
     graph: &Graph,
     members: &[(u32, Permutation)],
     order: &mut Vec<u32>,
     placed: &mut [bool],
-) {
+) -> usize {
     let (first, second) = (&members[0].1, &members[1].1);
     let mut columns: Vec<u32> = first.iter().map(|&(variable, _)| variable)
         .filter(|&variable| apply(second, variable) != variable).collect();
@@ -610,7 +657,7 @@ fn place_rows(
         sorted.windows(2).all(|pair| pair[0] != pair[1])
     };
     if columns.is_empty() || !distinct || rows.iter().any(|&variable| placed[variable as usize]) {
-        return;
+        return 0;
     }
     let has_row_excl = |variable: u32| -> bool {
         let mut exclusion = [(variable << 1) | 1, (apply(first, variable) << 1) | 1];
@@ -618,9 +665,9 @@ fn place_rows(
         graph.contains(&exclusion)
     };
     // Si las columnas participan en exclusiones binarias mutuas (~u v ~v, como aristas de un
-    // grafo en coloreado/asignación), ordenar primero un clique voraz de tamaño <= filas y luego
-    // por conectividad con el clique y grado: las cadenas lex-leader fijan todos los colores del
-    // clique en nivel 0 por propagación unitaria, sin cambiar la validez ni la prueba VeriPB.
+    // grafo en coloreado/asignación), ordenar primero un clique máximo acotado de tamaño <= filas
+    // y luego por conectividad con el clique y grado: las cadenas lex-leader fijan todos los
+    // colores del clique en nivel 0 por propagación unitaria, sin cambiar la validez ni VeriPB.
     let mut col_idx = vec![u32::MAX; graph.ids.len()];
     for (idx, &variable) in columns.iter().enumerate() {
         col_idx[variable as usize] = idx as u32;
@@ -647,12 +694,14 @@ fn place_rows(
         adj[u_idx].sort_unstable();
         adj[u_idx].dedup();
     }
+    let mut verified_clique_break = 0usize;
     if has_conflicts {
         let max_clique = members.len() + 1;
+        let row_excl: Vec<bool> = columns.iter().map(|&v| has_row_excl(v)).collect();
         let mut by_deg: Vec<usize> = (0..ncols).collect();
         by_deg.sort_unstable_by(|&a, &b| {
-            adj[b].len().cmp(&adj[a].len())
-                .then_with(|| has_row_excl(columns[b]).cmp(&has_row_excl(columns[a])))
+            row_excl[b].cmp(&row_excl[a])
+                .then_with(|| adj[b].len().cmp(&adj[a].len()))
                 .then_with(|| columns[a].cmp(&columns[b]))
         });
         let mut best_clique: Vec<usize> = Vec::new();
@@ -665,7 +714,9 @@ fn place_rows(
             let mut candidates: Vec<usize> = adj[start].clone();
             while clique.len() < max_clique && !candidates.is_empty() {
                 candidates.sort_unstable_by(|&a, &b| {
-                    adj[b].len().cmp(&adj[a].len()).then_with(|| columns[a].cmp(&columns[b]))
+                    row_excl[b].cmp(&row_excl[a])
+                        .then_with(|| adj[b].len().cmp(&adj[a].len()))
+                        .then_with(|| columns[a].cmp(&columns[b]))
                 });
                 let chosen = candidates[0];
                 clique.push(chosen);
@@ -682,6 +733,37 @@ fn place_rows(
                 }
             }
         }
+        // Búsqueda exacta acotada si la voraz no alcanzó un clique de tamaño `max_clique`.
+        if best_clique.len() < max_clique {
+            let mut current = Vec::with_capacity(max_clique);
+            let mut budget = CLIQUE_SEARCH_BUDGET;
+            extend_clique(
+                &adj, max_clique, &mut current, &by_deg,
+                &mut best_clique, &mut best_deg_sum, &mut budget,
+            );
+        }
+        // Verificar si las involuciones actúan exactamente sobre la matriz de filas y si el clique
+        // tiene ALO+AMO completo en todas sus columnas (cada columna rompe estrictamente un generador).
+        let exact_matrix = members.iter().all(|(_, inv)| inv.len() == 2 * ncols);
+        if exact_matrix && !best_clique.is_empty() {
+            let mut alo = Vec::with_capacity(members.len() + 1);
+            let clique_ok = best_clique.iter().all(|&u| {
+                if !row_excl[u] {
+                    return false;
+                }
+                let col = columns[u];
+                alo.clear();
+                alo.push(col << 1);
+                for (_, inv) in members {
+                    alo.push(apply(inv, col) << 1);
+                }
+                alo.sort_unstable();
+                graph.contains(&alo)
+            });
+            if clique_ok {
+                verified_clique_break = best_clique.len();
+            }
+        }
         let mut in_clique = vec![false; ncols];
         let mut clique_neighbors = vec![0usize; ncols];
         for &u in &best_clique {
@@ -692,7 +774,7 @@ fn place_rows(
         }
         let mut rest: Vec<usize> = (0..ncols).filter(|&u| !in_clique[u]).collect();
         rest.sort_unstable_by(|&a, &b| {
-            has_row_excl(columns[b]).cmp(&has_row_excl(columns[a]))
+            row_excl[b].cmp(&row_excl[a])
                 .then_with(|| clique_neighbors[b].cmp(&clique_neighbors[a]))
                 .then_with(|| adj[b].len().cmp(&adj[a].len()))
                 .then_with(|| columns[a].cmp(&columns[b]))
@@ -715,6 +797,7 @@ fn place_rows(
     for variable in rows {
         placed[variable as usize] = true;
     }
+    verified_clique_break
 }
 
 // Agrupamiento avaro. Para la menor variable v de cada celda aún sin mover se buscan
@@ -724,11 +807,11 @@ fn place_rows(
 // (v w2), ... se derivan por conjugación las transposiciones adyacentes (w1 w2),
 // (w2 w3), ..., cuyo predicado lex-leader ordena las filas por completo.
 // Devuelve los automorfismos a romper y la posición de cada variable en el orden global.
-fn discover(graph: &Graph, stop: Option<&AtomicBool>) -> (Vec<Permutation>, Vec<u32>) {
+fn discover(graph: &Graph, stop: Option<&AtomicBool>) -> (Vec<Permutation>, Vec<usize>, Vec<u32>) {
     let variables = graph.ids.len();
     let (base, count) = base_partition(graph);
     if count == 0 {
-        return (Vec::new(), (0..variables as u32).collect());
+        return (Vec::new(), Vec::new(), (0..variables as u32).collect());
     }
     // Celdas de variables como tramos de una lista ordenada por (color, variable).
     let mut members: Vec<u32> = (0..variables as u32)
@@ -744,7 +827,8 @@ fn discover(graph: &Graph, stop: Option<&AtomicBool>) -> (Vec<Permutation>, Vec<
     let mut orbits = Orbits((0..variables as u32).collect());
     let mut moved = vec![false; variables];
     let mut breakers: Vec<Permutation> = Vec::new();
-    let mut families: Vec<Vec<(u32, Permutation)>> = Vec::new();
+    let mut chain_limits: Vec<usize> = Vec::new();
+    let mut families: Vec<(Vec<(u32, Permutation)>, usize)> = Vec::new();
     let mut order: Vec<u32> = Vec::with_capacity(variables);
     let mut placed = vec![false; variables];
     let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Acquire));
@@ -799,6 +883,7 @@ fn discover(graph: &Graph, stop: Option<&AtomicBool>) -> (Vec<Permutation>, Vec<
         for (target, permutation) in star {
             if !is_involution(&permutation) {
                 breakers.push(permutation);
+                chain_limits.push(MAX_CHAIN);
                 continue;
             }
             let family = local.iter_mut().find(|family| family.iter().all(|(other, mate)| {
@@ -810,10 +895,12 @@ fn discover(graph: &Graph, stop: Option<&AtomicBool>) -> (Vec<Permutation>, Vec<
             }
         }
         for family in local {
-            if family.len() > 1 {
-                place_rows(graph, &family, &mut order, &mut placed);
-            }
-            families.push(family);
+            let clique_break = if family.len() > 1 {
+                place_rows(graph, &family, &mut order, &mut placed)
+            } else {
+                0
+            };
+            families.push((family, clique_break));
         }
     }
     order.extend((0..variables as u32).filter(|&variable| !placed[variable as usize]));
@@ -821,16 +908,23 @@ fn discover(graph: &Graph, stop: Option<&AtomicBool>) -> (Vec<Permutation>, Vec<
     for (position, &variable) in order.iter().enumerate() {
         rank[variable as usize] = position as u32;
     }
-    for mut family in families {
+    for (mut family, clique_break) in families {
         family.sort_unstable_by_key(|(target, _)| rank[*target as usize]);
+        let m = family.len();
+        let limit_for = |idx: usize| -> usize {
+            let t = (m - 1) - idx;
+            if t < clique_break { t + 1 } else { MAX_CHAIN }
+        };
         breakers.push(family[0].1.clone());
-        for pair in family.windows(2) {
+        chain_limits.push(limit_for(0));
+        for (idx, pair) in family.windows(2).enumerate() {
             let adjacent = conjugate(&pair[0].1, &pair[1].1);
             debug_assert!(is_automorphism(graph, &adjacent));
             breakers.push(adjacent);
+            chain_limits.push(limit_for(idx + 1));
         }
     }
-    (breakers, rank)
+    (breakers, chain_limits, rank)
 }
 
 // Un eslabón de la cadena lex-leader de σ: la pareja (u, σ(u)) y, salvo en el último, la
@@ -849,7 +943,7 @@ struct Link {
 // (empate hasta el eslabón anterior) ⇒ u ≤ σ(u). Si σ(v) = u, la pareja (v, u) repite el
 // empate de (u, v) y se omite. Si F ya contiene (¬u ∨ ¬σ(u)), la resolución elimina σ(u).
 // `next_tie` numera las variables de empate por encima de las de `graph`.
-fn lex_leader(permutation: &Permutation, rank: &[u32], next_tie: &mut u32) -> Vec<Link> {
+fn lex_leader(permutation: &Permutation, rank: &[u32], next_tie: &mut u32, max_chain: usize) -> Vec<Link> {
     let mut pairs = permutation.clone();
     pairs.sort_unstable_by_key(|&(variable, _)| rank[variable as usize]);
     let mut seen: Vec<u32> = Vec::new();
@@ -862,7 +956,7 @@ fn lex_leader(permutation: &Permutation, rank: &[u32], next_tie: &mut u32) -> Ve
         }
         let head = !seen.contains(&variable);
         if head {
-            if heads == MAX_CHAIN {
+            if heads == max_chain {
                 break;
             }
             heads += 1;
@@ -976,7 +1070,7 @@ pub fn break_symmetries_from(
         return SymmetryBreaking { generators: Vec::new(), clauses: Vec::new(), auxiliaries: 0 };
     }
     let graph = Graph::new(formula);
-    let (mut breakers, rank) = discover(&graph, stop);
+    let (mut breakers, chain_limits, rank) = discover(&graph, stop);
     let originals = graph.ids.len() as u32;
     let id = |variable: u32| {
         if variable < originals { graph.ids[variable as usize] } else { first_free + (variable - originals) }
@@ -986,8 +1080,8 @@ pub fn break_symmetries_from(
         if literal & 1 == 0 { variable } else { -variable }
     };
     let mut next_tie = originals;
-    let mut chains: Vec<Vec<Link>> = breakers.iter()
-        .map(|permutation| lex_leader(permutation, &rank, &mut next_tie))
+    let mut chains: Vec<Vec<Link>> = breakers.iter().zip(&chain_limits)
+        .map(|(permutation, &limit)| lex_leader(permutation, &rank, &mut next_tie, limit))
         .collect();
     let mut line: Vec<i32> = Vec::new();
     if let Some(log) = proof.as_deref_mut() {

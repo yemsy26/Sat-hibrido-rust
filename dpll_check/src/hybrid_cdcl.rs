@@ -618,6 +618,495 @@ impl Walker {
         done
     }
 }
+// Oráculo de dominios disjuntos (TabuCol generalizado sobre cláusulas ALO positivas y exclusiones
+// binarias negativas). Mantiene exactamente una variable activa por grupo y solo propone modelos
+// verificados contra la fórmula original; jamás emite UNSAT ni toca la traza de prueba.
+#[derive(Clone)]
+struct DomainWalker {
+    var_ids: Vec<u32>,
+    fixed: Vec<i8>,
+    active_groups: usize,
+    active_group_offsets: Vec<u32>,
+    active_group_vars: Vec<u32>,
+    active_var_group: Vec<u32>,
+    adj_offsets: Vec<u32>,
+    adj_data: Vec<u32>,
+    assign: Vec<u32>,
+    is_active: Vec<bool>,
+    conflict_count: Vec<u32>,
+    conflicting: Vec<u32>,
+    conf_pos: Vec<u32>,
+    tabu_until: Vec<u32>,
+    total_conflicts: usize,
+    best_run: usize,
+    best_global: usize,
+    best_assign: Vec<u32>,
+    iter: u32,
+    stale: usize,
+    restarts: usize,
+    rng: u64,
+}
+impl DomainWalker {
+    fn try_new(formula: &[Vec<i32>], seed: u64) -> Option<Self> {
+        if formula.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let mut var_ids: Vec<u32> = formula.iter().flatten().map(|&lit| {
+            assert!(lit != 0 && lit != i32::MIN, "Invalid SAT literal");
+            lit.unsigned_abs()
+        }).collect();
+        var_ids.sort_unstable();
+        var_ids.dedup();
+        let n = var_ids.len();
+        if n < 12 {
+            return None;
+        }
+        let mut clauses: Vec<Vec<u32>> = Vec::with_capacity(formula.len());
+        let mut packed: Vec<u32> = Vec::new();
+        for clause in formula {
+            packed.clear();
+            packed.extend(clause.iter().map(|&lit| {
+                let v = var_ids.binary_search(&lit.unsigned_abs()).expect("Variable indexed") as u32;
+                (v << 1) | u32::from(lit < 0)
+            }));
+            packed.sort_unstable();
+            packed.dedup();
+            if packed.windows(2).any(|p| p[0] ^ 1 == p[1]) {
+                continue;
+            }
+            clauses.push(packed.clone());
+        }
+        // Propagación unitaria en nivel 0 sobre la fórmula original.
+        let mut fixed = vec![0i8; n];
+        let mut sat = vec![false; clauses.len()];
+        let mut rem: Vec<u32> = clauses.iter().map(|c| c.len() as u32).collect();
+        let mut occ: Vec<Vec<usize>> = vec![Vec::new(); 2 * n];
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for (ci, cl) in clauses.iter().enumerate() {
+            if cl.len() == 1 {
+                sat[ci] = true;
+                queue.push_back(cl[0]);
+            } else {
+                for &lit in cl {
+                    occ[lit as usize].push(ci);
+                }
+            }
+        }
+        while let Some(lit) = queue.pop_front() {
+            let v = (lit >> 1) as usize;
+            let val = if lit & 1 == 0 { 1i8 } else { -1i8 };
+            if fixed[v] == -val {
+                return None;
+            }
+            if fixed[v] == val {
+                continue;
+            }
+            fixed[v] = val;
+            for &ci in &occ[lit as usize] {
+                sat[ci] = true;
+            }
+            for &ci in &occ[(lit ^ 1) as usize] {
+                if sat[ci] {
+                    continue;
+                }
+                rem[ci] -= 1;
+                if rem[ci] == 0 {
+                    return None;
+                }
+                if rem[ci] == 1 {
+                    if let Some(&unit) = clauses[ci].iter().find(|&&l| fixed[(l >> 1) as usize] == 0) {
+                        queue.push_back(unit);
+                    }
+                }
+            }
+        }
+        // Clasificar cláusulas activas: solo ALO positivas disjuntas y exclusiones binarias negativas.
+        let mut pos_clauses: Vec<Vec<u32>> = Vec::new();
+        let mut neg_bins: Vec<(u32, u32)> = Vec::new();
+        for (ci, cl) in clauses.iter().enumerate() {
+            if sat[ci] {
+                continue;
+            }
+            let free: Vec<u32> = cl.iter().copied().filter(|&l| fixed[(l >> 1) as usize] == 0).collect();
+            if free.is_empty() {
+                return None;
+            }
+            if free.len() == 2 && (free[0] & 1 == 1) && (free[1] & 1 == 1) {
+                neg_bins.push((free[0] >> 1, free[1] >> 1));
+            } else if (2..=64).contains(&free.len()) && free.iter().all(|&l| l & 1 == 0) {
+                pos_clauses.push(free.into_iter().map(|l| l >> 1).collect());
+            } else {
+                return None;
+            }
+        }
+        if pos_clauses.len() < 4 || neg_bins.is_empty() {
+            return None;
+        }
+        let mut base_var_group = vec![NONE; n];
+        let mut base_groups: Vec<Vec<u32>> = Vec::with_capacity(pos_clauses.len());
+        let mut max_group = 0usize;
+        for group in pos_clauses {
+            if group.iter().any(|&v| base_var_group[v as usize] != NONE) {
+                return None;
+            }
+            let gid = base_groups.len() as u32;
+            max_group = max_group.max(group.len());
+            for &v in &group {
+                base_var_group[v as usize] = gid;
+            }
+            base_groups.push(group);
+        }
+        if max_group < 3 {
+            return None;
+        }
+        let mut base_adj = vec![Vec::new(); n];
+        let mut inter_edges = 0usize;
+        for (a, b) in neg_bins {
+            let (ga, gb) = (base_var_group[a as usize], base_var_group[b as usize]);
+            if ga == NONE || gb == NONE {
+                return None;
+            }
+            if ga != gb {
+                base_adj[a as usize].push(b);
+                base_adj[b as usize].push(a);
+                inter_edges += 1;
+            }
+        }
+        if inter_edges == 0 {
+            return None;
+        }
+        for adj in &mut base_adj {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+        let mut active_group_offsets = Vec::with_capacity(base_groups.len() + 1);
+        active_group_offsets.push(0u32);
+        let mut active_group_vars = Vec::with_capacity(n);
+        let mut active_var_group = vec![NONE; n];
+        for group in &base_groups {
+            let ag = (active_group_offsets.len() - 1) as u32;
+            for &v in group {
+                active_var_group[v as usize] = ag;
+                active_group_vars.push(v);
+            }
+            active_group_offsets.push(active_group_vars.len() as u32);
+        }
+        let active_groups = active_group_offsets.len() - 1;
+        let mut adj_offsets = Vec::with_capacity(n + 1);
+        adj_offsets.push(0u32);
+        let mut adj_data = Vec::with_capacity(inter_edges * 2);
+        for v in 0..n {
+            if active_var_group[v] != NONE {
+                for &u in &base_adj[v] {
+                    if active_var_group[u as usize] != NONE {
+                        adj_data.push(u);
+                    }
+                }
+            }
+            adj_offsets.push(adj_data.len() as u32);
+        }
+        let mut dw = Self {
+            var_ids,
+            fixed,
+            active_groups,
+            active_group_offsets,
+            active_group_vars,
+            active_var_group,
+            adj_offsets,
+            adj_data,
+            assign: vec![0; active_groups],
+            is_active: vec![false; n],
+            conflict_count: vec![0; n],
+            conflicting: Vec::new(),
+            conf_pos: vec![NONE; active_groups],
+            tabu_until: vec![0; n],
+            total_conflicts: usize::MAX,
+            best_run: usize::MAX,
+            best_global: usize::MAX,
+            best_assign: Vec::new(),
+            iter: 0,
+            stale: 0,
+            restarts: 0,
+            rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+        };
+        dw.init_greedy(false);
+        dw.best_run = dw.total_conflicts;
+        dw.best_global = dw.total_conflicts;
+        dw.best_assign.clone_from(&dw.assign);
+        Some(dw)
+    }
+    #[inline]
+    fn next(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn reseed(&mut self, salt: u64) {
+        self.rng = (self.rng ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
+    }
+    fn solved(&self) -> bool {
+        self.best_global == 0
+    }
+    fn init_greedy(&mut self, perturbed: bool) {
+        self.is_active.fill(false);
+        self.conflict_count.fill(0);
+        self.conflicting.clear();
+        self.conf_pos.fill(NONE);
+        if self.active_groups == 0 {
+            self.total_conflicts = 0;
+            return;
+        }
+        let mut order: Vec<(u64, u32)> = Vec::with_capacity(self.active_groups);
+        for g in 0..self.active_groups {
+            let start = self.active_group_offsets[g] as usize;
+            let end = self.active_group_offsets[g + 1] as usize;
+            let deg: u64 = self.active_group_vars[start..end].iter()
+                .map(|&v| u64::from(self.adj_offsets[v as usize + 1] - self.adj_offsets[v as usize]))
+                .sum();
+            let key = if perturbed {
+                deg.saturating_mul(2) + (self.next() % (deg.max(1) * 3 + 5))
+            } else {
+                (deg << 16) | (self.next() & 0xffff)
+            };
+            order.push((key, g as u32));
+        }
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for &(_, g) in &order {
+            let start = self.active_group_offsets[g as usize] as usize;
+            let end = self.active_group_offsets[g as usize + 1] as usize;
+            let mut best_v = self.active_group_vars[start];
+            let mut best_c = u32::MAX;
+            let mut ties = 0u64;
+            for pos in start..end {
+                let v = self.active_group_vars[pos];
+                let c = self.conflict_count[v as usize];
+                if c < best_c {
+                    best_c = c;
+                    best_v = v;
+                    ties = 1;
+                } else if c == best_c {
+                    ties += 1;
+                    if self.next() % ties == 0 {
+                        best_v = v;
+                    }
+                }
+            }
+            self.assign[g as usize] = best_v;
+            self.is_active[best_v as usize] = true;
+            let a_start = self.adj_offsets[best_v as usize] as usize;
+            let a_end = self.adj_offsets[best_v as usize + 1] as usize;
+            for idx in a_start..a_end {
+                let nb = self.adj_data[idx] as usize;
+                self.conflict_count[nb] += 1;
+            }
+        }
+        let mut sum = 0usize;
+        for g in 0..self.active_groups {
+            let c = self.conflict_count[self.assign[g] as usize] as usize;
+            if c > 0 {
+                self.conf_pos[g] = self.conflicting.len() as u32;
+                self.conflicting.push(g as u32);
+                sum += c;
+            }
+        }
+        self.total_conflicts = sum / 2;
+    }
+    #[inline]
+    fn add_conflicting(&mut self, g: u32) {
+        if self.conf_pos[g as usize] == NONE {
+            self.conf_pos[g as usize] = self.conflicting.len() as u32;
+            self.conflicting.push(g);
+        }
+    }
+    #[inline]
+    fn remove_conflicting(&mut self, g: u32) {
+        let pos = self.conf_pos[g as usize];
+        if pos != NONE {
+            let last = self.conflicting.pop().expect("Conflicting group present");
+            if last != g {
+                self.conflicting[pos as usize] = last;
+                self.conf_pos[last as usize] = pos;
+            }
+            self.conf_pos[g as usize] = NONE;
+        }
+    }
+    fn walk(&mut self, moves: usize, cancel: Option<&AtomicBool>) -> usize {
+        if self.total_conflicts == 0 {
+            return 0;
+        }
+        const TENURE_TENTHS: [usize; 4] = [6, 6, 8, 5];
+        const BASE_TENURE: [u32; 4] = [1, 4, 7, 2];
+        let base_stale = self.active_groups.saturating_mul(400).clamp(25_000, 100_000);
+        let mut done = 0usize;
+        while done < moves && self.total_conflicts > 0 {
+            if done & 4095 == 4095 && cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                break;
+            }
+            let stale_limit = base_stale << (self.restarts & 3);
+            if self.stale >= stale_limit {
+                self.restarts += 1;
+                self.init_greedy(true);
+                self.tabu_until.fill(0);
+                self.iter = 0;
+                self.best_run = self.total_conflicts;
+                self.stale = 0;
+                if self.total_conflicts < self.best_global {
+                    self.best_global = self.total_conflicts;
+                    self.best_assign.clone_from(&self.assign);
+                    if self.total_conflicts == 0 {
+                        break;
+                    }
+                }
+            }
+            if self.iter == u32::MAX - 4096 {
+                self.tabu_until.fill(0);
+                self.iter = 0;
+            }
+            self.iter += 1;
+            let iter = self.iter;
+            let cur_total = self.total_conflicts as i32;
+            let best_run = self.best_run as i32;
+            let mut best_delta = i32::MAX;
+            let mut best_g = NONE;
+            let mut best_v = NONE;
+            let mut best_ties = 0u64;
+            let mut fb_delta = i32::MAX;
+            let mut fb_g = NONE;
+            let mut fb_v = NONE;
+            let mut fb_ties = 0u64;
+            for idx in 0..self.conflicting.len() {
+                let g = self.conflicting[idx];
+                let old_v = self.assign[g as usize];
+                let old_c = self.conflict_count[old_v as usize] as i32;
+                let start = self.active_group_offsets[g as usize] as usize;
+                let end = self.active_group_offsets[g as usize + 1] as usize;
+                for pos in start..end {
+                    let new_v = self.active_group_vars[pos];
+                    if new_v == old_v {
+                        continue;
+                    }
+                    let delta = self.conflict_count[new_v as usize] as i32 - old_c;
+                    let allowed = self.tabu_until[new_v as usize] <= iter || cur_total + delta < best_run;
+                    if allowed {
+                        if delta < best_delta {
+                            best_delta = delta;
+                            best_g = g;
+                            best_v = new_v;
+                            best_ties = 1;
+                        } else if delta == best_delta {
+                            best_ties += 1;
+                            if self.next() % best_ties == 0 {
+                                best_g = g;
+                                best_v = new_v;
+                            }
+                        }
+                    } else if best_g == NONE {
+                        if delta < fb_delta {
+                            fb_delta = delta;
+                            fb_g = g;
+                            fb_v = new_v;
+                            fb_ties = 1;
+                        } else if delta == fb_delta {
+                            fb_ties += 1;
+                            if self.next() % fb_ties == 0 {
+                                fb_g = g;
+                                fb_v = new_v;
+                            }
+                        }
+                    }
+                }
+            }
+            let (win_g, win_v, win_delta) = if best_g != NONE {
+                (best_g, best_v, best_delta)
+            } else if fb_g != NONE {
+                (fb_g, fb_v, fb_delta)
+            } else {
+                break;
+            };
+            let old_v = self.assign[win_g as usize];
+            self.is_active[old_v as usize] = false;
+            self.is_active[win_v as usize] = true;
+            self.assign[win_g as usize] = win_v;
+            let o_start = self.adj_offsets[old_v as usize] as usize;
+            let o_end = self.adj_offsets[old_v as usize + 1] as usize;
+            for pos in o_start..o_end {
+                let nb = self.adj_data[pos] as usize;
+                self.conflict_count[nb] -= 1;
+                if self.is_active[nb] && self.conflict_count[nb] == 0 {
+                    let ng = self.active_var_group[nb];
+                    self.remove_conflicting(ng);
+                }
+            }
+            let n_start = self.adj_offsets[win_v as usize] as usize;
+            let n_end = self.adj_offsets[win_v as usize + 1] as usize;
+            for pos in n_start..n_end {
+                let nb = self.adj_data[pos] as usize;
+                self.conflict_count[nb] += 1;
+                if self.is_active[nb] && self.conflict_count[nb] == 1 {
+                    let ng = self.active_var_group[nb];
+                    self.add_conflicting(ng);
+                }
+            }
+            if self.conflict_count[win_v as usize] == 0 {
+                self.remove_conflicting(win_g);
+            }
+            self.total_conflicts = (cur_total + win_delta) as usize;
+            let slot = self.restarts & 3;
+            let tenure = (self.next() % 10) as u32
+                + ((self.total_conflicts * TENURE_TENTHS[slot]) / 10) as u32
+                + BASE_TENURE[slot];
+            self.tabu_until[old_v as usize] = iter.saturating_add(tenure);
+            done += 1;
+            if self.total_conflicts < self.best_run {
+                self.best_run = self.total_conflicts;
+                self.stale = 0;
+                if self.total_conflicts < self.best_global {
+                    self.best_global = self.total_conflicts;
+                    self.best_assign.clone_from(&self.assign);
+                }
+            } else {
+                self.stale += 1;
+            }
+        }
+        done
+    }
+    fn apply_best_phases(&self, state_vars: &[u32], phases: &mut [u8]) {
+        let mut vals = vec![false; self.var_ids.len()];
+        for (v, &f) in self.fixed.iter().enumerate() {
+            if f == 1 {
+                vals[v] = true;
+            }
+        }
+        for &v in &self.best_assign {
+            vals[v as usize] = true;
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.var_ids.len() && j < state_vars.len() {
+            match self.var_ids[i].cmp(&state_vars[j]) {
+                std::cmp::Ordering::Equal => {
+                    phases[j] = u8::from(!vals[i]);
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+    }
+    fn model(&self) -> Vec<i32> {
+        let mut vals = vec![false; self.var_ids.len()];
+        for (v, &f) in self.fixed.iter().enumerate() {
+            if f == 1 {
+                vals[v] = true;
+            }
+        }
+        for &v in &self.best_assign {
+            vals[v as usize] = true;
+        }
+        signed_model(&self.var_ids, vals.into_iter())
+    }
+}
 const DECAY: f64 = 0.95;
 const CLEANUP_INTERVAL: u64 = 64;
 const HEAVY_TAIL_GC_INTERVAL: u64 = 10_000;
@@ -811,15 +1300,6 @@ fn variable_of(literal: u32) -> usize {
     (literal >> 1) as usize
 }
 #[derive(Clone)]
-struct DomainGuide {
-    /// Grupo de dominio al que pertenece cada variable, o `NONE` si no pertenece a ninguno.
-    var_group: Vec<u32>,
-    /// Rangos CSR en `group_vars` para cada grupo de dominio (cláusulas ALO positivas disjuntas).
-    group_offsets: Vec<u32>,
-    group_vars: Vec<u32>,
-}
-
-#[derive(Clone)]
 struct State {
     arena: Vec<u32>,
     watches: Vec<Vec<Watcher>>,
@@ -828,7 +1308,6 @@ struct State {
     levels: Vec<u32>,
     reasons: Vec<u32>,
     phases: Vec<u8>,
-    domains: Option<Arc<DomainGuide>>,
     // Fases del tramo más largo sin conflicto: `target` desde el último cambio de fases y
     // `best` desde el último regreso a ellas. El modo estable decide por `target`.
     target: Vec<u8>,
@@ -863,6 +1342,7 @@ struct State {
     cleanup_interval: u64,
     next_cleanup: u64,
     walker: Option<Walker>,
+    domain_walker: Option<DomainWalker>,
     next_reignition: u64,
     ignited: bool,
     propagated: u64,
@@ -879,7 +1359,6 @@ impl State {
             levels: vec![0; variables],
             reasons: vec![NO_REASON; variables],
             phases: vec![0; variables],
-            domains: None,
             target: vec![NO_PHASE; variables],
             best: vec![NO_PHASE; variables],
             target_assigned: 0,
@@ -912,6 +1391,7 @@ impl State {
             cleanup_interval: CLEANUP_INTERVAL,
             next_cleanup: CLEANUP_INTERVAL,
             walker: None,
+            domain_walker: None,
             next_reignition: 0,
             ignited: false,
             propagated: 0,
@@ -1406,26 +1886,45 @@ impl State {
             variable
         };
         let target = if self.stable { self.target[variable as usize] } else { NO_PHASE };
-        let mut phase = if target == NO_PHASE { self.phases[variable as usize] } else { target };
-        if let Some(guide) = &self.domains {
-            let g = guide.var_group[variable as usize];
-            if g != NONE {
-                let start = guide.group_offsets[g as usize] as usize;
-                let end = guide.group_offsets[g as usize + 1] as usize;
-                let satisfied = guide.group_vars[start..end]
-                    .iter()
-                    .any(|&u| self.values[(u << 1) as usize] == 1);
-                if satisfied {
-                    // Evitar asignar un segundo valor en codificaciones sin AMO.
-                    phase = 1;
-                }
-            }
-        }
+        let phase = if target == NO_PHASE { self.phases[variable as usize] } else { target };
         Some((variable << 1) | u32::from(phase))
     }
     // El oráculo solo lee las unidades de la raíz y solo escribe fases:
     // nunca toca valores, antecedentes, watches ni el trail.
-    fn reignite(&mut self, configuration: ReignitionConfig, cancel: Option<&AtomicBool>) -> bool {
+    fn reignite(
+        &mut self,
+        variables: &[u32],
+        configuration: ReignitionConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
+        if let Some(mut dw) = self.domain_walker.take() {
+            let started = Instant::now();
+            // No fijar en `dw` las unidades añadidas por simetría: en grafos simétricos
+            // congelar el clique elimina (k! - 1)/k! cuencas equivalentes de búsqueda local.
+            let prev_best = dw.best_global;
+            let mut budget = configuration.oracle.flips_per_variable
+                .saturating_mul(dw.active_groups.max(1))
+                .saturating_mul(24)
+                .clamp(1_000, 200_000);
+            if self.ignited {
+                let earned = (self.propagated - self.reignition_mark) / 2;
+                budget = budget.min(usize::try_from(earned).unwrap_or(usize::MAX));
+            }
+            let moves = dw.walk(budget, cancel);
+            self.reignition_mark = self.propagated;
+            let solved = dw.solved();
+            if !self.ignited || dw.best_global < prev_best {
+                dw.apply_best_phases(variables, &mut self.phases);
+                self.forget_target();
+            }
+            self.domain_walker = Some(dw);
+            self.ignited = true;
+            self.next_reignition = self.conflicts.saturating_add(configuration.interval as u64);
+            self.stats.reignitions += 1;
+            self.stats.reignition_flips += moves;
+            self.stats.reignition_ms += started.elapsed().as_secs_f64() * 1000.0;
+            return solved;
+        }
         let Some(mut walker) = self.walker.take() else { return false; };
         let started = Instant::now();
         let root = self.trail_limits.first().copied().unwrap_or(self.trail.len());
@@ -1458,6 +1957,9 @@ impl State {
         solved
     }
     fn oracle_model(&self, variables: &[u32]) -> Vec<i32> {
+        if let Some(dw) = self.domain_walker.as_ref().filter(|dw| dw.solved()) {
+            return dw.model();
+        }
         let walker = self.walker.as_ref().expect("Only the oracle reports its own model");
         signed_model(variables, walker.best_values.iter().copied())
     }
@@ -1592,8 +2094,6 @@ fn prepare_formula(formula: &[Vec<i32>], oracle: Option<OracleConfig>) -> Option
     // Copia plana para el oráculo; las unidades le llegan después por el trail raíz.
     let mut walk_literals = Vec::new();
     let mut walk_offsets = vec![0_u32];
-    let mut neg_bin_deg = vec![0u32; variables.len()];
-    let mut pos_candidates: Vec<Vec<u32>> = Vec::new();
     for clause in formula {
         packed.clear();
         packed.extend(clause.iter().map(|&literal| {
@@ -1607,12 +2107,6 @@ fn prepare_formula(formula: &[Vec<i32>], oracle: Option<OracleConfig>) -> Option
         if packed.windows(2).any(|pair| pair[0] ^ 1 == pair[1]) {
             continue;
         }
-        if packed.len() == 2 && (packed[0] & 1 == 1) && (packed[1] & 1 == 1) {
-            neg_bin_deg[variable_of(packed[0])] += 1;
-            neg_bin_deg[variable_of(packed[1])] += 1;
-        } else if (3..=16).contains(&packed.len()) && packed.iter().all(|&lit| lit & 1 == 0) {
-            pos_candidates.push(packed.iter().map(|&lit| lit >> 1).collect());
-        }
         for &literal in &packed {
             state.scores[variable_of(literal)] += 1.0;
         }
@@ -1621,34 +2115,6 @@ fn prepare_formula(formula: &[Vec<i32>], oracle: Option<OracleConfig>) -> Option
             walk_literals.extend_from_slice(&packed);
             walk_offsets.push(u32::try_from(walk_literals.len())
                 .expect("Oracle arena exceeds 2^32 literals"));
-        }
-    }
-    // Detectar estructura de dominios disjuntos (coloreado / asignación) solo si cubre >= 25 % de variables.
-    if pos_candidates.len() >= 4 {
-        let mut var_group = vec![NONE; variables.len()];
-        let mut group_offsets = vec![0u32];
-        let mut group_vars = Vec::new();
-        let mut covered = 0usize;
-        for group in pos_candidates {
-            if group.iter().all(|&v| var_group[v as usize] == NONE && neg_bin_deg[v as usize] > 0) {
-                let gid = (group_offsets.len() - 1) as u32;
-                for &v in &group {
-                    var_group[v as usize] = gid;
-                    group_vars.push(v);
-                }
-                covered += group.len();
-                group_offsets.push(group_vars.len() as u32);
-            }
-        }
-        if group_offsets.len() - 1 >= 4 && covered * 4 >= variables.len() {
-            for &v in &group_vars {
-                state.scores[v as usize] += f64::from(neg_bin_deg[v as usize]);
-            }
-            state.domains = Some(Arc::new(DomainGuide {
-                var_group,
-                group_offsets,
-                group_vars,
-            }));
         }
     }
     if state.root_unsat {
@@ -1676,7 +2142,7 @@ fn external(variables: &[u32], clause: &[u32], line: &mut Vec<i32>) {
     }));
 }
 pub fn solve_cdcl(formula: &[Vec<i32>]) -> (Option<Vec<i32>>, SolveStats) {
-    let (model, stats, _) = solve_cdcl_inner(formula, None, None, None);
+    let (model, stats, _) = solve_cdcl_inner(formula, None, None, None, None);
     (model, stats)
 }
 // Igual que `solve_cdcl_with_reignition`, registrando cada cláusula aprendida o borrada.
@@ -1686,14 +2152,14 @@ pub fn solve_cdcl_with_proof(
     config: ReignitionConfig,
     proof: &mut dyn ProofLog,
 ) -> (Option<Vec<i32>>, SolveStats) {
-    let (model, stats, _) = solve_cdcl_inner(formula, Some(config), Some(proof), None);
+    let (model, stats, _) = solve_cdcl_inner(formula, Some(formula), Some(config), Some(proof), None);
     (model, stats)
 }
 pub fn solve_cdcl_with_reignition(
     formula: &[Vec<i32>],
     config: ReignitionConfig,
 ) -> (Option<Vec<i32>>, SolveStats) {
-    let (model, stats, _) = solve_cdcl_inner(formula, Some(config), None, None);
+    let (model, stats, _) = solve_cdcl_inner(formula, Some(formula), Some(config), None, None);
     (model, stats)
 }
 // La búsqueda en serie con un observador que lee sus contadores y puede pararla. El tercer
@@ -1704,19 +2170,40 @@ pub fn solve_cdcl_observed(
     proof: Option<&mut (dyn ProofLog + '_)>,
     progress: Option<&SwarmProgress>,
 ) -> (Option<Vec<i32>>, SolveStats, bool) {
-    solve_cdcl_inner(formula, Some(config), proof, progress)
+    solve_cdcl_inner(formula, Some(formula), Some(config), proof, progress)
+}
+pub(crate) fn solve_cdcl_observed_with_domain(
+    formula: &[Vec<i32>],
+    domain_formula: Option<&[Vec<i32>]>,
+    config: ReignitionConfig,
+    proof: Option<&mut (dyn ProofLog + '_)>,
+    progress: Option<&SwarmProgress>,
+) -> (Option<Vec<i32>>, SolveStats, bool) {
+    solve_cdcl_inner(formula, domain_formula, Some(config), proof, progress)
 }
 fn solve_cdcl_inner<'a>(
     formula: &[Vec<i32>],
+    domain_formula: Option<&[Vec<i32>]>,
     config: Option<ReignitionConfig>,
     proof: Option<&'a mut (dyn ProofLog + '_)>,
     progress: Option<&'a SwarmProgress>,
 ) -> (Option<Vec<i32>>, SolveStats, bool) {
     let feedback = active(config);
-    let prepared = prepare_formula(formula, feedback.map(|configuration| configuration.oracle));
+    let domain_walker = feedback
+        .zip(domain_formula)
+        .and_then(|(configuration, source)| DomainWalker::try_new(source, configuration.oracle.seed));
+    let bit_oracle = if domain_walker.is_some() {
+        None
+    } else {
+        feedback.map(|configuration| configuration.oracle)
+    };
+    let prepared = prepare_formula(formula, bit_oracle);
     let Some((mut state, variables)) = prepared else {
         return (None, SolveStats { conflicts: 1, ..SolveStats::default() }, false);
     };
+    if !state.root_unsat {
+        state.domain_walker = domain_walker;
+    }
     let control = SearchControl {
         cube: &[], cancel: progress.map(|observer| &observer.stop), sharing: None,
         proof: proof.map(|proof| proof as &mut dyn ProofLog),
@@ -1888,7 +2375,7 @@ fn search<const BUDGETED: bool, const TRACK_DEPTH: bool>(
         }
         if let Some(configuration) = feedback {
             // Ignición inicial: primer fixpoint de la búsqueda, todavía en el nivel 0.
-            if !state.ignited && state.reignite(configuration, cancel) {
+            if !state.ignited && state.reignite(variables, configuration, cancel) {
                 return SearchOutcome::Sat(state.oracle_model(variables));
             }
         }
@@ -1930,7 +2417,7 @@ fn search<const BUDGETED: bool, const TRACK_DEPTH: bool>(
             if let Some(configuration) = feedback {
                 // Re-ignición: solo aquí, con el trail recién limpiado por el restart.
                 if state.conflicts >= state.next_reignition && !state.root_unsat
-                    && state.reignite(configuration, cancel)
+                    && state.reignite(variables, configuration, cancel)
                 {
                     return SearchOutcome::Sat(state.oracle_model(variables));
                 }
@@ -2053,6 +2540,9 @@ fn swarm_worker(
     if let Some(walker) = state.walker.as_mut() {
         walker.reseed(u64::from(owner) + 1);
     }
+    if let Some(dw) = state.domain_walker.as_mut() {
+        dw.reseed(u64::from(owner) + 1);
+    }
     let feedback = active(Some(config.reignition));
     // El contexto de intercambio vive lo que el worker, no lo que un cubo.
     let mut link = (config.share_enabled && config.share_capacity != 0)
@@ -2157,7 +2647,7 @@ fn solve_swarm_inner(
     }
     if let Some(configuration) = feedback {
         // Ignición única antes de cubicar: las fases del oráculo ordenan los cubos.
-        if base.reignite(configuration, progress.map(|observer| &observer.stop)) {
+        if base.reignite(&variables, configuration, progress.map(|observer| &observer.stop)) {
             stats.total = base.stats;
             return (Some(base.oracle_model(&variables)), stats);
         }
@@ -2353,6 +2843,9 @@ fn recube_worker(
     let mut hard_trail = Vec::new();
     if let Some(walker) = state.walker.as_mut() {
         walker.reseed(owner as u64 + 1);
+    }
+    if let Some(dw) = state.domain_walker.as_mut() {
+        dw.reseed(owner as u64 + 1);
     }
     let feedback = active(Some(config.reignition));
     let mut link = (config.share_enabled && config.share_capacity != 0)
@@ -2619,7 +3112,7 @@ pub fn solve_swarm_with_recubing(
         return (Some(extract_model(&base, &variables)), stats);
     }
     if let Some(configuration) = feedback {
-        if base.reignite(configuration, progress.map(|observer| &observer.stop)) {
+        if base.reignite(&variables, configuration, progress.map(|observer| &observer.stop)) {
             stats.total = base.stats;
             return (Some(base.oracle_model(&variables)), stats);
         }
