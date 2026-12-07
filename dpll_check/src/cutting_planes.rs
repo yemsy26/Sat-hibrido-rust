@@ -1654,15 +1654,120 @@ fn div_ceil_i128(n: i128, d: i128) -> Option<i128> {
     }
 }
 
+/// Certificado dual entero exacto de la relajación lineal: representa la combinación válida
+/// `denom * (-obj) + sum_{(cid, l_i)} l_i * orig_cid` en aritmética entera exacta `i128`.
+///
+/// Sirve simultáneamente para:
+/// 1. Garantizar la cota inferior dual `lower_bound = ceil(N / denom)` en nivel 0.
+/// 2. Inyectar un corte PB certificado en VeriPB (`pol`) que ejecuta fijación exacta por
+///    coste reducido en nivel 0 y poda dinámica por cota dual durante toda la búsqueda.
+#[derive(Clone, Debug)]
+struct DualCertificate {
+    denom: u128,
+    multipliers: Vec<(usize, u128)>,
+    reduced_costs: Vec<i128>,
+    rhs_base: i128,
+    lower_bound: i128,
+}
+
+/// Construye y certifica un `DualCertificate` a partir de multiplicadores enteros exactos
+/// `(cid, l_i > 0)` y denominador entero `denom > 0`.
+/// Garantía: toda la aritmética es comprobada en `i128` (cero coma flotante).
+fn build_dual_certificate(
+    solver: &CpSolver,
+    raw_multipliers: &[(usize, u128)],
+    raw_denom: u128,
+    obj_coeff: &[i128],
+    obj_const: i128,
+    is_fixed: &[bool],
+    fixed_val: &[bool],
+) -> Option<DualCertificate> {
+    if raw_denom == 0 || raw_multipliers.is_empty() {
+        return None;
+    }
+    // Reducir `raw_denom` y `l_i` por su GCD común para mantener coeficientes compactos.
+    let mut g = raw_denom;
+    for &(_, l) in raw_multipliers {
+        if l > 0 {
+            g = gcd_u128(g, l);
+            if g == 1 {
+                break;
+            }
+        }
+    }
+    let denom = raw_denom / g;
+    let denom_i = i128::try_from(denom).ok()?;
+    let mut multipliers: Vec<(usize, u128)> = Vec::with_capacity(raw_multipliers.len());
+    for &(cid, l) in raw_multipliers {
+        let reduced = l / g;
+        if reduced > 0 {
+            multipliers.push((cid, reduced));
+        }
+    }
+    if multipliers.is_empty() {
+        return None;
+    }
+
+    let vars = solver.vars;
+    let mut a = vec![0i128; vars];
+    let mut k_dual: i128 = 0;
+
+    for &(cid, l_u) in &multipliers {
+        let l_int = i128::try_from(l_u).ok()?;
+        let c = &solver.constraints[cid];
+        let mut neg_sum: i128 = 0;
+        for &(w, lit) in &c.terms {
+            let wi = i128::try_from(w).ok()?;
+            let lw = l_int.checked_mul(wi)?;
+            let v = (lit >> 1) as usize;
+            if lit & 1 == 0 {
+                a[v] = a[v].checked_add(lw)?;
+            } else {
+                a[v] = a[v].checked_sub(lw)?;
+                neg_sum = neg_sum.checked_add(wi)?;
+            }
+        }
+        let di = i128::try_from(c.degree).ok()?;
+        let diff = neg_sum.checked_sub(di)?;
+        let term_k = l_int.checked_mul(diff)?;
+        k_dual = k_dual.checked_add(term_k)?;
+    }
+
+    let base_const = denom_i.checked_mul(obj_const)?.checked_sub(k_dual)?;
+    let mut reduced_costs = vec![0i128; vars];
+    let mut acc = base_const;
+    let mut rhs_base = base_const;
+
+    for v in 0..vars {
+        let dc = denom_i.checked_mul(obj_coeff[v])?;
+        let rc = dc.checked_sub(a[v])?;
+        reduced_costs[v] = rc;
+        if rc > 0 {
+            rhs_base = rhs_base.checked_add(rc)?;
+        }
+        let contrib = if is_fixed[v] {
+            if fixed_val[v] { rc } else { 0 }
+        } else {
+            rc.min(0)
+        };
+        acc = acc.checked_add(contrib)?;
+    }
+
+    let lower_bound = div_ceil_i128(acc, denom_i)?;
+    Some(DualCertificate {
+        denom,
+        multipliers,
+        reduced_costs,
+        rhs_base,
+        lower_bound,
+    })
+}
+
 /// Certifica en aritmética entera exacta (`i128`, cero coma flotante) un vector de multiplicadores
 /// duales no negativos `lambdas[i] >= 0` (uno por restricción en `orig_cids`).
 ///
-/// Escala los multiplicadores a enteros no negativos `l_i = round(lambdas[i] * D)` con denominador
-/// común entero `D > 0` y evalúa exactamente:
-/// `D * obj(x) - sum_i l_i * (lhs_i(x) - d_i) >= N`, devolviendo `Some(ceil(N / D))`.
-///
-/// Garantía matemática: para cualquier `lambdas >= 0` (incluso inexactos o ruidosos), el valor
-/// devuelto jamás excede el coste óptimo entero del problema original.
+/// Garantía matemática: para cualquier `lambdas >= 0` (incluso inexactos o ruidosos), el
+/// `DualCertificate` devuelto jamás excede el coste óptimo entero del problema original.
 fn certify_dual_multipliers(
     solver: &CpSolver,
     orig_cids: &[usize],
@@ -1671,8 +1776,7 @@ fn certify_dual_multipliers(
     is_fixed: &[bool],
     fixed_val: &[bool],
     lambdas: &[f64],
-) -> Option<i128> {
-    let vars = solver.vars;
+) -> Option<DualCertificate> {
     let mut max_lambda = 0.0_f64;
     for &lam in lambdas {
         if lam.is_finite() && lam > max_lambda {
@@ -1684,123 +1788,32 @@ fn certify_dual_multipliers(
     }
 
     // Elegir escala inicial segura que evite desbordamiento de `i128`, reduciendo si hiciera falta.
-    let mut denom: i128 = 1 << 20;
+    let mut denom: u128 = 1 << 20;
+    let mut mults: Vec<(usize, u128)> = Vec::new();
     while denom >= 1 {
-        let mut ok = true;
-        let mut a = vec![0i128; vars];
-        let mut k_dual: i128 = 0;
         let scale = denom as f64;
-        let mut any_nonzero = false;
-
+        let mut overflow = false;
+        mults.clear();
         for (&cid, &lam) in orig_cids.iter().zip(lambdas) {
             if !lam.is_finite() || lam <= 0.0 {
                 continue;
             }
             let scaled = (lam * scale).round();
-            if !scaled.is_finite() || scaled <= 0.0 || scaled >= (1_u128 << 62) as f64 {
-                if scaled >= (1_u128 << 62) as f64 {
-                    ok = false;
-                    break;
-                }
-                continue;
-            }
-            let l_int = scaled as i128;
-            if l_int <= 0 {
-                continue;
-            }
-            any_nonzero = true;
-            let c = &solver.constraints[cid];
-            let mut neg_sum: i128 = 0;
-            for &(w, lit) in &c.terms {
-                let Ok(wi) = i128::try_from(w) else {
-                    ok = false;
-                    break;
-                };
-                let Some(lw) = l_int.checked_mul(wi) else {
-                    ok = false;
-                    break;
-                };
-                let v = (lit >> 1) as usize;
-                if lit & 1 == 0 {
-                    match a[v].checked_add(lw) {
-                        Some(val) => a[v] = val,
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                } else {
-                    match a[v].checked_sub(lw) {
-                        Some(val) => a[v] = val,
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    match neg_sum.checked_add(wi) {
-                        Some(val) => neg_sum = val,
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !ok {
+            if !scaled.is_finite() || scaled >= (1_u128 << 56) as f64 {
+                overflow = true;
                 break;
             }
-            let Ok(di) = i128::try_from(c.degree) else {
-                ok = false;
-                break;
-            };
-            let Some(diff) = neg_sum.checked_sub(di) else {
-                ok = false;
-                break;
-            };
-            let Some(term_k) = l_int.checked_mul(diff) else {
-                ok = false;
-                break;
-            };
-            match k_dual.checked_add(term_k) {
-                Some(val) => k_dual = val,
-                None => {
-                    ok = false;
-                    break;
-                }
+            if scaled > 0.0 {
+                mults.push((cid, scaled as u128));
             }
         }
-
-        if ok && any_nonzero {
-            let mut total = denom.checked_mul(obj_const).and_then(|v| v.checked_sub(k_dual));
-            if let Some(mut acc) = total {
-                for v in 0..vars {
-                    let Some(dc) = denom.checked_mul(obj_coeff[v]) else {
-                        total = None;
-                        break;
-                    };
-                    let Some(rc) = dc.checked_sub(a[v]) else {
-                        total = None;
-                        break;
-                    };
-                    let contrib = if is_fixed[v] {
-                        if fixed_val[v] { rc } else { 0 }
-                    } else {
-                        rc.min(0)
-                    };
-                    match acc.checked_add(contrib) {
-                        Some(next) => acc = next,
-                        None => {
-                            total = None;
-                            break;
-                        }
-                    }
-                }
-                if total.is_some() {
-                    return div_ceil_i128(acc, denom);
-                }
+        if !overflow && !mults.is_empty() {
+            if let Some(cert) = build_dual_certificate(
+                solver, &mults, denom, obj_coeff, obj_const, is_fixed, fixed_val,
+            ) {
+                return Some(cert);
             }
         }
-
         if denom == 1 {
             break;
         }
@@ -1810,6 +1823,143 @@ fn certify_dual_multipliers(
         }
     }
     None
+}
+
+/// Inyecta el corte PB derivado de `cert` + `soli_id` para `best_cost` en nivel 0:
+/// `denom * (-obj >= -(best_cost - 1)) + sum l_i * orig_i`, emitido como paso `pol` válido en VeriPB.
+///
+/// Efecto triple exacto y certificable:
+/// 1. Si `cert.lower_bound >= best_cost`, genera contradicción inmediata en nivel 0 (demuestra óptimo).
+/// 2. Fija automáticamente en nivel 0 toda variable libre cuyo coste reducido cumpla
+///    `|r_v| > denom * (best_cost - 1) - N` (reduced cost fixing exacto).
+/// 3. Permanece activo en `CpSolver` para podar dinámicamente cualquier rama cuya suma de costes
+///    reducidos desfavorables supere la holgura restante (`slack < 0`).
+///
+/// Devuelve `true` si ya demostró contradicción global (óptimo alcanzado).
+fn inject_dual_cut<W: Write>(
+    solver: &mut CpSolver,
+    cert: &DualCertificate,
+    best_cost: i128,
+    soli_id: u64,
+    mut proof: Option<&mut OpbProofWriter<W>>,
+) -> bool {
+    if cert.multipliers.is_empty() {
+        return false;
+    }
+    let Ok(denom_i) = i128::try_from(cert.denom) else {
+        return false;
+    };
+    let Some(d_target) = best_cost.checked_sub(1).and_then(|t| denom_i.checked_mul(t)) else {
+        return false;
+    };
+    let Some(raw_deg) = cert.rhs_base.checked_sub(d_target) else {
+        return false;
+    };
+    if raw_deg <= 0 {
+        return false;
+    }
+    let mut deg = raw_deg as u128;
+
+    let mut terms: Vec<(u128, u32)> = Vec::new();
+    for (v, &rc) in cert.reduced_costs.iter().enumerate() {
+        if rc > 0 {
+            terms.push((rc as u128, ((v as u32) << 1) | 1));
+        } else if rc < 0 {
+            terms.push((rc.unsigned_abs(), (v as u32) << 1));
+        }
+    }
+
+    let trace = proof.is_some();
+    let mut ops: Vec<PolOp> = if trace {
+        let mut ops = Vec::with_capacity(2 + 3 * cert.multipliers.len() + 6);
+        ops.push(PolOp::Id(soli_id));
+        if cert.denom > 1 {
+            ops.push(PolOp::Mul(cert.denom));
+        }
+        for &(cid, l_i) in &cert.multipliers {
+            ops.push(PolOp::Id(solver.constraints[cid].proof_id));
+            if l_i > 1 {
+                ops.push(PolOp::Mul(l_i));
+            }
+            ops.push(PolOp::Add);
+        }
+        ops
+    } else {
+        Vec::new()
+    };
+
+    // Simplificar por GCD de los coeficientes de la izquierda (mantiene validez exacta en VeriPB `d`).
+    if !terms.is_empty() {
+        let mut g = terms[0].0;
+        for &(w, _) in &terms[1..] {
+            g = gcd_u128(g, w);
+            if g == 1 {
+                break;
+            }
+        }
+        if g > 1 {
+            for (w, _) in &mut terms {
+                *w /= g;
+            }
+            deg = ceil_div(deg, g);
+            if trace {
+                ops.push(PolOp::Div(g));
+            }
+        }
+    }
+
+    // Saturar coeficientes `w > deg` (`PolOp::Sat`).
+    let mut sat_changed = false;
+    for (w, _) in &mut terms {
+        if *w > deg {
+            *w = deg;
+            sat_changed = true;
+        }
+    }
+    if sat_changed && trace {
+        ops.push(PolOp::Sat);
+    }
+
+    // Si los coeficientes aún exceden `COEFF_SOFT_CAP`, reducir mediante división segura (`d`).
+    if deg > COEFF_SOFT_CAP {
+        let div = ceil_div(deg, COEFF_SOFT_CAP);
+        for (w, _) in &mut terms {
+            *w = ceil_div(*w, div);
+        }
+        deg = ceil_div(deg, div);
+        if trace {
+            ops.push(PolOp::Div(div));
+        }
+        let mut sat2 = false;
+        for (w, _) in &mut terms {
+            if *w > deg {
+                *w = deg;
+                sat2 = true;
+            }
+        }
+        if sat2 && trace {
+            ops.push(PolOp::Sat);
+        }
+    }
+
+    terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let pid = if let Some(log) = proof.as_deref_mut() {
+        log.emit_pol(&ops)
+    } else {
+        0
+    };
+
+    if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
+        if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+            return true;
+        }
+    }
+    if let Some(confl) = solver.propagate() {
+        if solver.analyze_and_learn(confl, proof).is_none() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Representación dispersa equilibrada de la relajación LP conjunta `A x >= B, 0 <= x <= 1`
@@ -2246,7 +2396,7 @@ fn compute_root_lower_bound(
     obj_terms: &[(i64, i32)],
     upper_bound: Option<i128>,
     stop: Option<&AtomicBool>,
-) -> Option<i128> {
+) -> (Option<i128>, Option<DualCertificate>) {
     let vars = solver.vars;
     let mut obj_coeff = vec![0i128; vars];
     let mut obj_const: i128 = 0;
@@ -2256,15 +2406,22 @@ fn compute_root_lower_bound(
         }
         let v = lit.unsigned_abs() as usize - 1;
         if v >= vars {
-            return None;
+            return (None, None);
         }
         let ci = i128::from(c);
-        if lit > 0 {
-            obj_coeff[v] = obj_coeff[v].checked_add(ci)?;
+        let next_v = if lit > 0 {
+            obj_coeff[v].checked_add(ci)
         } else {
-            obj_coeff[v] = obj_coeff[v].checked_sub(ci)?;
-            obj_const = obj_const.checked_add(ci)?;
-        }
+            let Some(next_c) = obj_const.checked_add(ci) else {
+                return (None, None);
+            };
+            obj_const = next_c;
+            obj_coeff[v].checked_sub(ci)
+        };
+        let Some(val) = next_v else {
+            return (None, None);
+        };
+        obj_coeff[v] = val;
     }
 
     // Asignación más favorable respetando asignaciones forzadas en nivel 0.
@@ -2279,19 +2436,23 @@ fn compute_root_lower_bound(
             fav[v] = true;
             is_fixed[v] = true;
             fixed_val[v] = true;
-            base_lb = base_lb.checked_add(obj_coeff[v])?;
-            fixed_obj_const = fixed_obj_const.checked_add(obj_coeff[v])?;
+            let Some(b) = base_lb.checked_add(obj_coeff[v]) else { return (None, None); };
+            let Some(f) = fixed_obj_const.checked_add(obj_coeff[v]) else { return (None, None); };
+            base_lb = b;
+            fixed_obj_const = f;
         } else if val == -1 {
             fav[v] = false;
             is_fixed[v] = true;
             fixed_val[v] = false;
         } else if obj_coeff[v] < 0 {
             fav[v] = true;
-            base_lb = base_lb.checked_add(obj_coeff[v])?;
+            let Some(b) = base_lb.checked_add(obj_coeff[v]) else { return (None, None); };
+            base_lb = b;
         }
     }
 
     let mut best_lb = base_lb;
+    let mut best_cert: Option<DualCertificate> = None;
     let mut orig_cids: Vec<usize> = Vec::new();
     let mut cover: Vec<(u128, u128)> = Vec::new();
     for (cid, c) in solver.constraints.iter().enumerate() {
@@ -2328,10 +2489,12 @@ fn compute_root_lower_bound(
         let mut rem = deficit;
         let mut penalty: u128 = 0;
         let mut feasible_lp = true;
+        let mut break_item: Option<(u128, u128)> = None;
         for &(g, w) in &cover {
             if rem == 0 {
                 break;
             }
+            break_item = Some((g, w));
             if w <= rem {
                 rem -= w;
                 match penalty.checked_add(g) {
@@ -2362,6 +2525,28 @@ fn compute_root_lower_bound(
                 if cand_lb > best_lb {
                     best_lb = cand_lb;
                 }
+                if let Some((g_star, w_star)) = break_item {
+                    if g_star > 0 && w_star > 0
+                        && best_cert.as_ref().is_none_or(|prev| cand_lb > prev.lower_bound)
+                    {
+                        if let Some(cert) = build_dual_certificate(
+                            solver,
+                            &[(cid, g_star)],
+                            w_star,
+                            &obj_coeff,
+                            obj_const,
+                            &is_fixed,
+                            &fixed_val,
+                        ) {
+                            if cert.lower_bound > best_lb {
+                                best_lb = cert.lower_bound;
+                            }
+                            if best_cert.as_ref().is_none_or(|prev| cert.lower_bound > prev.lower_bound) {
+                                best_cert = Some(cert);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2372,15 +2557,18 @@ fn compute_root_lower_bound(
             let mut simplex_tried = false;
             if let Some(lambdas) = solve_dual_simplex_multipliers(&lp, stop) {
                 simplex_tried = true;
-                if let Some(lb) = certify_dual_multipliers(
+                if let Some(cert) = certify_dual_multipliers(
                     solver, &orig_cids, &obj_coeff, obj_const, &is_fixed, &fixed_val, &lambdas,
                 ) {
-                    if lb > best_lb {
-                        best_lb = lb;
+                    if cert.lower_bound > best_lb {
+                        best_lb = cert.lower_bound;
+                    }
+                    if best_cert.as_ref().is_none_or(|prev| cert.lower_bound > prev.lower_bound) {
+                        best_cert = Some(cert);
                     }
                 }
             }
-            // Si el problema excedió el tamaño de tableau o el simplex no mejoró el tope,
+            // Si el problema excedió el tamaño de tableau o el simplex no cerró el hueco,
             // ejecutar también ascenso subgradiente lagrangiano (disperso y acotado).
             if (!simplex_tried || upper_bound.is_none_or(|ub| best_lb < ub))
                 && !stop.is_some_and(|s| s.load(Ordering::Acquire))
@@ -2388,11 +2576,14 @@ fn compute_root_lower_bound(
                 if let Some(lambdas) =
                     solve_lagrangian_subgradient(&lp, fixed_obj_const as f64, upper_bound, stop)
                 {
-                    if let Some(lb) = certify_dual_multipliers(
+                    if let Some(cert) = certify_dual_multipliers(
                         solver, &orig_cids, &obj_coeff, obj_const, &is_fixed, &fixed_val, &lambdas,
                     ) {
-                        if lb > best_lb {
-                            best_lb = lb;
+                        if cert.lower_bound > best_lb {
+                            best_lb = cert.lower_bound;
+                        }
+                        if best_cert.as_ref().is_none_or(|prev| cert.lower_bound > prev.lower_bound) {
+                            best_cert = Some(cert);
                         }
                     }
                 }
@@ -2400,7 +2591,7 @@ fn compute_root_lower_bound(
         }
     }
 
-    Some(best_lb)
+    (Some(best_lb), best_cert)
 }
 
 /// Cota inferior dual independiente para problemas OPB (útil también en la ruta CNF con `--cnf`).
@@ -2420,7 +2611,7 @@ pub fn objective_lower_bound(problem: &Problem) -> Option<i128> {
     if solver.propagate().is_some() {
         return None;
     }
-    compute_root_lower_bound(&solver, obj_terms, None, None)
+    compute_root_lower_bound(&solver, obj_terms, None, None).0
 }
 
 /// Resuelve un problema OPB directamente mediante Planos de Corte (sin bit-blasting a CNF),
@@ -2508,8 +2699,8 @@ pub fn solve_opb<W: Write>(
     let initial_incumbent = find_initial_incumbent(problem, &solver, obj_terms, stop);
     let incumbent_ub = initial_incumbent.as_ref().map(|&(_, c)| c);
 
-    // Cota inferior dual válida sobre restricciones originales + asignaciones de nivel 0.
-    let root_lb = compute_root_lower_bound(&solver, obj_terms, incumbent_ub, stop);
+    // Cota inferior dual válida y certificado entero exacto sobre restricciones originales + nivel 0.
+    let (root_lb, dual_cert) = compute_root_lower_bound(&solver, obj_terms, incumbent_ub, stop);
     solver.stats.lower_bound = root_lb;
 
     if let Some((model, cost)) = initial_incumbent {
@@ -2545,6 +2736,25 @@ pub fn solve_opb<W: Write>(
                         let (m, c) = best.unwrap();
                         return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
                     }
+                }
+                if let Some(confl) = solver.propagate() {
+                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                        if let Some(log) = proof.as_deref() {
+                            solver.stats.proof_lines = log.lines();
+                        }
+                        let (m, c) = best.unwrap();
+                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                    }
+                }
+            }
+            // Inyectar corte dual certificado: fija variables por coste reducido y poda por cota dual.
+            if let Some(cert) = &dual_cert {
+                if inject_dual_cut(&mut solver, cert, cost, soli_id, proof.as_deref_mut()) {
+                    if let Some(log) = proof.as_deref() {
+                        solver.stats.proof_lines = log.lines();
+                    }
+                    let (m, c) = best.unwrap();
+                    return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
                 }
             }
         }
@@ -2585,6 +2795,24 @@ pub fn solve_opb<W: Write>(
                 }
                 if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
                     if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                        if let Some(log) = proof.as_deref() {
+                            solver.stats.proof_lines = log.lines();
+                        }
+                        let (m, c) = best.unwrap();
+                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                    }
+                }
+                if let Some(confl) = solver.propagate() {
+                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                        if let Some(log) = proof.as_deref() {
+                            solver.stats.proof_lines = log.lines();
+                        }
+                        let (m, c) = best.unwrap();
+                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                    }
+                }
+                if let Some(cert) = &dual_cert {
+                    if inject_dual_cut(&mut solver, cert, cost, soli_id, proof.as_deref_mut()) {
                         if let Some(log) = proof.as_deref() {
                             solver.stats.proof_lines = log.lines();
                         }

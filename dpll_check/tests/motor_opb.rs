@@ -583,3 +583,120 @@ fn joint_dual_lower_bound_with_fixed_vars_never_exceeds_brute_force_optimum() {
     }
     assert_eq!(checked, 120);
 }
+
+fn generate_bin_packing_text(weights: &[i64], cap: i64, n_bins: usize) -> String {
+    let n_items = weights.len();
+    let x = |i: usize, b: usize| i * n_bins + b + 1;
+    let y = |b: usize| n_items * n_bins + b + 1;
+    let mut text = String::from("min: ");
+    for b in 0..n_bins {
+        text.push_str(&format!("+1 x{} ", y(b)));
+    }
+    text.push_str(";\n");
+    for i in 0..n_items {
+        for b in 0..n_bins {
+            text.push_str(&format!("+1 x{} ", x(i, b)));
+        }
+        text.push_str("= 1 ;\n");
+    }
+    for b in 0..n_bins {
+        text.push_str(&format!("+{cap} x{} ", y(b)));
+        for (i, &w) in weights.iter().enumerate() {
+            text.push_str(&format!("-{w} x{} ", x(i, b)));
+        }
+        text.push_str(">= 0 ;\n");
+    }
+    text
+}
+
+fn generate_mkp_text(n_items: usize, n_dims: usize, seed: u64) -> String {
+    let mut next = generator(seed);
+    let values: Vec<i64> = (0..n_items).map(|_| 20 + next(81) as i64).collect();
+    let mut text = String::from("min: ");
+    for (j, &v) in values.iter().enumerate() {
+        text.push_str(&format!("-{v} x{} ", j + 1));
+    }
+    text.push_str(";\n");
+    for _ in 0..n_dims {
+        let ws: Vec<i64> = (0..n_items).map(|_| 5 + next(46) as i64).collect();
+        let cap = (ws.iter().sum::<i64>() as f64 * 0.45) as i64;
+        for (j, &w) in ws.iter().enumerate() {
+            text.push_str(&format!("-{w} x{} ", j + 1));
+        }
+        text.push_str(&format!(">= -{cap} ;\n"));
+    }
+    text
+}
+
+#[test]
+fn dual_cut_proves_optimum_on_large_knapsacks_bin_packing_and_mkp() {
+    let scratch = Scratch::new("dual_opt");
+
+    // 1. Mochilas grandes (100 correlacionada y 120 no correlacionada): ahora demuestran OPTIMUM.
+    for &(label, items, seed, corr) in &[
+        ("kp100_corr.opb", 100usize, 0x2020_3030_4040_5051u64, true),
+        ("kp120_uncorr.opb", 120usize, 0x1234_5678_9abc_def1u64, false),
+    ] {
+        let (text, _, _, _, opt) = generate_knapsack(items, seed, corr);
+        let input = scratch.file(label, &text);
+        let out = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "5"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(30), "{label}: esperado OPTIMUM\n{stdout}\n{stderr}");
+        let last = stdout.lines().last().unwrap();
+        assert_eq!(parse_json_i64_field(last, "cost"), Some(opt), "{label}: {last}");
+        assert_eq!(parse_json_i64_field(last, "lower_bound"), Some(opt), "{label}: {last}");
+    }
+
+    // 2. Empaquetado de cajas (14 objetos, capacidad 100, 10 cajas): demuestra OPTIMUM = 5.
+    let bp_text = generate_bin_packing_text(&[45, 42, 38, 37, 35, 33, 31, 29, 27, 25, 24, 22, 20, 18], 100, 10);
+    let bp_input = scratch.file("bp14.opb", &bp_text);
+    let bp_out = motor(&["solve", &bp_input, "--no-verify", "--json", "--timeout", "5"]);
+    let bp_stdout = String::from_utf8_lossy(&bp_out.stdout);
+    assert_eq!(bp_out.status.code(), Some(30), "{bp_stdout}\n{}", String::from_utf8_lossy(&bp_out.stderr));
+    let bp_last = bp_stdout.lines().last().unwrap();
+    assert_eq!(parse_json_i64_field(bp_last, "cost"), Some(5), "{bp_last}");
+    assert_eq!(parse_json_i64_field(bp_last, "lower_bound"), Some(5), "{bp_last}");
+
+    // 3. Mochila multidimensional (50 objetos x 5 dimensiones): demuestra OPTIMUM.
+    let mkp_text = generate_mkp_text(50, 5, 303);
+    let mkp_input = scratch.file("mkp50x5.opb", &mkp_text);
+    let mkp_out = motor(&["solve", &mkp_input, "--no-verify", "--json", "--timeout", "5"]);
+    let mkp_stdout = String::from_utf8_lossy(&mkp_out.stdout);
+    assert_eq!(mkp_out.status.code(), Some(30), "{mkp_stdout}\n{}", String::from_utf8_lossy(&mkp_out.stderr));
+    let mkp_last = mkp_stdout.lines().last().unwrap();
+    let cost = parse_json_i64_field(mkp_last, "cost").expect("sin cost");
+    assert_eq!(parse_json_i64_field(mkp_last, "lower_bound"), Some(cost), "{mkp_last}");
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn dual_cut_optimality_proofs_are_certified_by_veripb() {
+    let scratch = Scratch::new("dual_veripb");
+
+    let (kp_text, _, _, _, kp_opt) = generate_knapsack(100, 0x2020_3030_4040_5051, true);
+    let kp_in = scratch.file("kp100.opb", &kp_text);
+    let kp_out = motor(&["solve", &kp_in, "--json", "--timeout", "10"]);
+    let kp_stdout = String::from_utf8_lossy(&kp_out.stdout);
+    assert_eq!(kp_out.status.code(), Some(30), "{kp_stdout}\n{}", String::from_utf8_lossy(&kp_out.stderr));
+    let kp_last = kp_stdout.lines().last().unwrap();
+    assert_eq!(parse_json_i64_field(kp_last, "cost"), Some(kp_opt));
+    assert!(kp_last.contains("\"proof_checked\":true"), "{kp_last}");
+
+    let bp_text = generate_bin_packing_text(&[45, 42, 38, 37, 35, 33, 31, 29, 27, 25, 24, 22, 20, 18], 100, 10);
+    let bp_in = scratch.file("bp14.opb", &bp_text);
+    let bp_out = motor(&["solve", &bp_in, "--json", "--timeout", "10"]);
+    let bp_stdout = String::from_utf8_lossy(&bp_out.stdout);
+    assert_eq!(bp_out.status.code(), Some(30), "{bp_stdout}\n{}", String::from_utf8_lossy(&bp_out.stderr));
+    let bp_last = bp_stdout.lines().last().unwrap();
+    assert_eq!(parse_json_i64_field(bp_last, "cost"), Some(5));
+    assert!(bp_last.contains("\"proof_checked\":true"), "{bp_last}");
+
+    let mkp_text = generate_mkp_text(50, 5, 303);
+    let mkp_in = scratch.file("mkp50x5.opb", &mkp_text);
+    let mkp_out = motor(&["solve", &mkp_in, "--json", "--timeout", "15"]);
+    let mkp_stdout = String::from_utf8_lossy(&mkp_out.stdout);
+    assert_eq!(mkp_out.status.code(), Some(30), "{mkp_stdout}\n{}", String::from_utf8_lossy(&mkp_out.stderr));
+    let mkp_last = mkp_stdout.lines().last().unwrap();
+    assert!(mkp_last.contains("\"proof_checked\":true"), "{mkp_last}");
+}
