@@ -728,3 +728,93 @@ fn large_unsat_opb_with_core_respects_short_timeout_and_returns_rc20() {
     let sub_in = scratch.file("sub300.opb", &sub_text);
     assert_eq!(motor(&["solve", &sub_in, "--no-verify"]).status.code(), Some(20));
 }
+
+fn generate_set_cover_text(n_elem: usize, n_sets: usize, seed: u64) -> (String, Vec<i64>, Vec<Vec<usize>>) {
+    let mut next = generator(seed);
+    let costs: Vec<i64> = (0..n_sets).map(|_| 10 + next(41) as i64).collect();
+    let mut text = String::from("min: ");
+    for (j, &c) in costs.iter().enumerate() {
+        text.push_str(&format!("+{c} x{} ", j + 1));
+    }
+    text.push_str(";\n");
+    let mut rows = Vec::with_capacity(n_elem);
+    for _ in 0..n_elem {
+        let k = 8 + next(7) as usize;
+        let mut chosen: Vec<usize> = (0..k * 2).map(|_| next(n_sets as u64) as usize).collect();
+        chosen.sort_unstable();
+        chosen.dedup();
+        chosen.truncate(k);
+        if chosen.is_empty() {
+            chosen.push(0);
+        }
+        for &j in &chosen {
+            text.push_str(&format!("+1 x{} ", j + 1));
+        }
+        text.push_str(">= 1 ;\n");
+        rows.push(chosen);
+    }
+    (text, costs, rows)
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn multi_constraint_set_cover_and_mkp_verify_with_veripb_fast() {
+    use std::time::Instant;
+    let scratch = Scratch::new("opb_verify_multi");
+
+    // 1. Cobertura de conjuntos 80x100 (multi-restriccion con miles de pasos `pol`).
+    let (sc_text, sc_costs, sc_rows) = generate_set_cover_text(80, 100, 0x5c80_0100_0001);
+    let sc_in = scratch.file("cobertura_80_100.opb", &sc_text);
+    let sc_nv = motor(&["solve", &sc_in, "--no-verify", "--json", "--timeout", "15"]);
+    assert_eq!(sc_nv.status.code(), Some(30), "{}", String::from_utf8_lossy(&sc_nv.stderr));
+    let sc_nv_last = String::from_utf8_lossy(&sc_nv.stdout);
+    let sc_opt = parse_json_i64_field(sc_nv_last.lines().last().unwrap(), "cost").unwrap();
+
+    let t0 = Instant::now();
+    let sc_v = motor(&["solve", &sc_in, "--json", "--timeout", "15"]);
+    let sc_elapsed = t0.elapsed();
+    let sc_stdout = String::from_utf8_lossy(&sc_v.stdout);
+    assert_eq!(sc_v.status.code(), Some(30), "{sc_stdout}\n{}", String::from_utf8_lossy(&sc_v.stderr));
+    let sc_last = sc_stdout.lines().last().unwrap();
+    assert!(sc_last.contains("\"proof_checked\":true"), "{sc_last}");
+    assert!(sc_last.contains("\"model_checked\":true"), "{sc_last}");
+    assert_eq!(parse_json_i64_field(sc_last, "cost"), Some(sc_opt), "{sc_last}");
+    assert_eq!(parse_json_i64_field(sc_last, "lower_bound"), Some(sc_opt), "{sc_last}");
+    let sc_model = parse_json_model(sc_last);
+    assert_eq!(sc_model.len(), 100);
+    let sc_sel: Vec<bool> = sc_model.iter().map(|&l| l > 0).collect();
+    for (ri, row) in sc_rows.iter().enumerate() {
+        assert!(row.iter().any(|&j| sc_sel[j]), "elemento {ri} sin cubrir en modelo certificado");
+    }
+    let sc_eval: i64 = sc_costs.iter().enumerate().filter(|&(j, _)| sc_sel[j]).map(|(_, &c)| c).sum();
+    assert_eq!(sc_eval, sc_opt);
+    assert!(sc_elapsed.as_secs_f64() < 10.0, "set cover 80x100 con --verify tardo {:.2}s", sc_elapsed.as_secs_f64());
+
+    // 2. Mochila multidimensional 50x5 (multi-restriccion con corte dual certificado).
+    let mkp_text = generate_mkp_text(50, 5, 0x5050_0005_0002);
+    let mkp_in = scratch.file("mochila_multi_50x5.opb", &mkp_text);
+    let mkp_nv = motor(&["solve", &mkp_in, "--no-verify", "--json", "--timeout", "15"]);
+    assert_eq!(mkp_nv.status.code(), Some(30), "{}", String::from_utf8_lossy(&mkp_nv.stderr));
+    let mkp_nv_last = String::from_utf8_lossy(&mkp_nv.stdout);
+    let mkp_opt = parse_json_i64_field(mkp_nv_last.lines().last().unwrap(), "cost").unwrap();
+
+    let t1 = Instant::now();
+    let mkp_v = motor(&["solve", &mkp_in, "--json", "--timeout", "15"]);
+    let mkp_elapsed = t1.elapsed();
+    let mkp_stdout = String::from_utf8_lossy(&mkp_v.stdout);
+    assert_eq!(mkp_v.status.code(), Some(30), "{mkp_stdout}\n{}", String::from_utf8_lossy(&mkp_v.stderr));
+    let mkp_last = mkp_stdout.lines().last().unwrap();
+    assert!(mkp_last.contains("\"proof_checked\":true"), "{mkp_last}");
+    assert!(mkp_last.contains("\"model_checked\":true"), "{mkp_last}");
+    assert_eq!(parse_json_i64_field(mkp_last, "cost"), Some(mkp_opt), "{mkp_last}");
+    assert_eq!(parse_json_i64_field(mkp_last, "lower_bound"), Some(mkp_opt), "{mkp_last}");
+    let mkp_prob = motor_core::opb::parse(&mkp_text).unwrap();
+    let mkp_model = parse_json_model(mkp_last);
+    let mut assign = vec![false; mkp_prob.variables as usize + 1];
+    for lit in mkp_model {
+        assign[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    assert!(motor_core::opb::satisfies(&mkp_prob, &assign));
+    assert_eq!(motor_core::opb::evaluate(mkp_prob.objective.as_deref().unwrap(), &assign), i128::from(mkp_opt));
+    assert!(mkp_elapsed.as_secs_f64() < 10.0, "mkp 50x5 con --verify tardo {:.2}s", mkp_elapsed.as_secs_f64());
+}

@@ -1033,19 +1033,19 @@ fn run_pb_cutting_planes(
 ) -> Result<Solution, SolveError> {
     let options = context.options;
     let mut stats = Stats { variables: problem.variables, clauses: problem.constraints.len(), ..Stats::default() };
-    let workspace = Workspace::create()?;
-    let compressed = options.proof.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "zst"));
-    let trace = workspace.0.join(if compressed { "f.pbp.zst" } else { "f.pbp" });
     let wants_trace = context.certify || options.proof.is_some();
+    let workspace = if wants_trace { Some(Workspace::create()?) } else { None };
+    let compressed = options.proof.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "zst"));
+    let trace = workspace.as_ref().map(|ws| ws.0.join(if compressed { "f.pbp.zst" } else { "f.pbp" }));
     let objective = problem.objective.is_some();
     let mut improved_cb = |cost: i128| {
         if let Some(handler) = &options.on_event {
             handler(&Event::Improved { cost });
         }
     };
-    let (outcome, cp_stats) = if wants_trace {
+    let (outcome, cp_stats) = if let Some(trace_path) = trace.as_deref() {
         let sink = Meter {
-            sink: TraceFile::create(&trace).map_err(at_path(&trace))?,
+            sink: TraceFile::create(trace_path).map_err(at_path(trace_path))?,
             gauge: Arc::clone(&context.gauge),
             cap: context.cap,
         };
@@ -1061,8 +1061,8 @@ fn run_pb_cutting_planes(
             CpOutcome::Optimum { cost, .. } => (true, Some(*cost)),
             _ => (false, None),
         };
-        let meter = writer.finish(objective, opt_cost, refuted).map_err(at_path(&trace))?;
-        meter.sink.close().map_err(at_path(&trace))?;
+        let meter = writer.finish(objective, opt_cost, refuted).map_err(at_path(trace_path))?;
+        meter.sink.close().map_err(at_path(trace_path))?;
         (outcome, cp_stats)
     } else {
         cutting_planes::solve_opb::<Vec<u8>>(
@@ -1134,6 +1134,8 @@ fn run_pb_cutting_planes(
             }
             return Ok(solution);
         }
+        let workspace = workspace.as_ref().expect("workspace de certificacion");
+        let trace = trace.as_deref().expect("traza de certificacion");
         let opb_copy = workspace.0.join("f.opb");
         let opb_path = match file {
             Some(path) => path,
@@ -1143,7 +1145,7 @@ fn run_pb_cutting_planes(
             }
         };
         let expected_opt = best.as_ref().map(|&(_, c)| c);
-        match verifier::check_opb_proof(opb_path, &trace, expected_opt, objective, Some(&context.progress.stop))
+        match verifier::check_opb_proof(opb_path, trace, expected_opt, objective, Some(&context.progress.stop))
             .map_err(SolveError::Verifier)?
         {
             ProofCheck::Verified => {}
@@ -1177,8 +1179,8 @@ fn run_pb_cutting_planes(
     };
     let mut solution = context.finish(stats, status, None);
     solution.proof_checked = refuted && context.certify;
-    if let Some(kept) = options.proof.as_ref().filter(|_| wants_trace) {
-        std::fs::copy(&trace, kept).map_err(at_path(kept))?;
+    if let (Some(kept), Some(trace)) = (options.proof.as_ref(), trace.as_deref()) {
+        std::fs::copy(trace, kept).map_err(at_path(kept))?;
         solution.proof = Some(kept.clone());
     }
     if let Some((model, cost)) = best {

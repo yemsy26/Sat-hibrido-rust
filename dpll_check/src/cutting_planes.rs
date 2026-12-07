@@ -7,21 +7,25 @@
 //! el `.opb` original con `veripb --opb`.
 
 use crate::opb::{self, Problem};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const NO_REASON: usize = usize::MAX;
 /// Límite seguro de coeficiente durante análisis para impedir desbordamiento en `u128`.
 const COEFF_SOFT_CAP: u128 = 1_u128 << 58;
 const INIT_CLEANUP_CONFLICTS: u64 = 2000;
+const PROOF_FLUSH_AT: usize = 192 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum PolOp {
     Id(u64),
     Lit(u32),
+    Weaken(u32),
     Add,
-    Mul(u128),
-    Div(u128),
+    Mul(u64),
+    MulBig(u32),
+    Div(u64),
+    DivBig(u32),
     Sat,
 }
 
@@ -62,7 +66,8 @@ pub enum CpOutcome {
 
 /// Escritor de trazas VeriPB 3.0.2 nativas para OPB (`pol`, `soli`, `del id`, `conclusion`).
 pub struct OpbProofWriter<W: Write> {
-    out: BufWriter<W>,
+    sink: W,
+    buf: Vec<u8>,
     next_id: u64,
     lines: u64,
     error: Option<io::Error>,
@@ -71,59 +76,138 @@ pub struct OpbProofWriter<W: Write> {
 impl<W: Write> OpbProofWriter<W> {
     pub fn new(sink: W, input_constraints: usize) -> Self {
         let mut writer = Self {
-            out: BufWriter::with_capacity(1 << 16, sink),
+            sink,
+            buf: Vec::with_capacity(PROOF_FLUSH_AT + 16 * 1024),
             next_id: input_constraints as u64 + 1,
             lines: 0,
             error: None,
         };
-        writer.write_str("pseudo-Boolean proof version 3.0\nf ");
-        writer.write_str(&input_constraints.to_string());
-        writer.write_str(";\n");
+        writer.write_bytes(b"pseudo-Boolean proof version 3.0\nf ");
+        writer.write_u64(input_constraints as u64);
+        writer.write_bytes(b";\n");
         writer
     }
 
-    fn write_str(&mut self, s: &str) {
-        if self.error.is_none() {
-            if let Err(e) = self.out.write_all(s.as_bytes()) {
-                self.error = Some(e);
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, mut value: u64) {
+        let mut digits = [0_u8; 20];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
             }
+        }
+        self.buf.extend_from_slice(&digits[start..]);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, mut value: u128) {
+        if value <= u64::MAX as u128 {
+            self.write_u64(value as u64);
+            return;
+        }
+        let mut digits = [0_u8; 39];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.buf.extend_from_slice(&digits[start..]);
+    }
+
+    #[inline]
+    fn write_i128(&mut self, value: i128) {
+        if value < 0 {
+            self.buf.push(b'-');
+        }
+        self.write_u128(value.unsigned_abs());
+    }
+
+    #[inline]
+    fn maybe_drain(&mut self) {
+        if self.buf.len() >= PROOF_FLUSH_AT {
+            self.drain();
         }
     }
 
-    fn emit_pol(&mut self, ops: &[PolOp]) -> u64 {
+    fn drain(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        if self.error.is_none() {
+            if let Err(e) = self.sink.write_all(&self.buf) {
+                self.error = Some(e);
+            }
+        }
+        self.buf.clear();
+    }
+
+    fn emit_pol(&mut self, ops: &[PolOp], big_nums: &[u128]) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.lines += 1;
-        self.write_str("pol");
-        for op in ops {
-            self.write_str(" ");
-            match *op {
-                PolOp::Id(cid) => self.write_str(&cid.to_string()),
+        self.write_bytes(b"pol");
+        for &op in ops {
+            match op {
+                PolOp::Id(cid) => {
+                    self.buf.push(b' ');
+                    self.write_u64(cid);
+                }
                 PolOp::Lit(lit) => {
                     if lit & 1 == 1 {
-                        self.write_str("~x");
+                        self.write_bytes(b" ~x");
                     } else {
-                        self.write_str("x");
+                        self.write_bytes(b" x");
                     }
-                    self.write_str(&((lit >> 1) + 1).to_string());
+                    self.write_u64(u64::from((lit >> 1) + 1));
                 }
-                PolOp::Add => self.write_str("+"),
+                PolOp::Weaken(var) => {
+                    self.write_bytes(b" x");
+                    self.write_u64(u64::from(var + 1));
+                    self.write_bytes(b" w");
+                }
+                PolOp::Add => self.write_bytes(b" +"),
                 PolOp::Mul(m) => {
-                    self.write_str(&m.to_string());
-                    self.write_str(" *");
+                    self.buf.push(b' ');
+                    self.write_u64(m);
+                    self.write_bytes(b" *");
+                }
+                PolOp::MulBig(idx) => {
+                    self.buf.push(b' ');
+                    self.write_u128(big_nums[idx as usize]);
+                    self.write_bytes(b" *");
                 }
                 PolOp::Div(d) => {
-                    self.write_str(&d.to_string());
-                    self.write_str(" d");
+                    self.buf.push(b' ');
+                    self.write_u64(d);
+                    self.write_bytes(b" d");
                 }
-                PolOp::Sat => self.write_str("s"),
+                PolOp::DivBig(idx) => {
+                    self.buf.push(b' ');
+                    self.write_u128(big_nums[idx as usize]);
+                    self.write_bytes(b" d");
+                }
+                PolOp::Sat => self.write_bytes(b" s"),
             }
         }
         // VeriPB exige al menos un operador si solo hay un ID en la pila.
         if ops.len() == 1 {
-            self.write_str(" 1 *");
+            self.write_bytes(b" 1 *");
         }
-        self.write_str(";\n");
+        self.write_bytes(b";\n");
+        self.maybe_drain();
         id
     }
 
@@ -131,28 +215,30 @@ impl<W: Write> OpbProofWriter<W> {
         let id = self.next_id;
         self.next_id += 1;
         self.lines += 1;
-        self.write_str("soli");
+        self.write_bytes(b"soli");
         for v in 1..=vars {
             if model.get(v).copied().unwrap_or(false) {
-                self.write_str(" x");
+                self.write_bytes(b" x");
             } else {
-                self.write_str(" ~x");
+                self.write_bytes(b" ~x");
             }
-            self.write_str(&v.to_string());
+            self.write_u64(v as u64);
         }
-        self.write_str(";\n");
+        self.write_bytes(b";\n");
+        self.maybe_drain();
         id
     }
 
     fn emit_delete_ids(&mut self, ids: &[u64]) {
         for chunk in ids.chunks(64) {
             self.lines += 1;
-            self.write_str("del id");
+            self.write_bytes(b"del id");
             for &id in chunk {
-                self.write_str(" ");
-                self.write_str(&id.to_string());
+                self.buf.push(b' ');
+                self.write_u64(id);
             }
-            self.write_str(";\n");
+            self.write_bytes(b";\n");
+            self.maybe_drain();
         }
     }
 
@@ -161,24 +247,29 @@ impl<W: Write> OpbProofWriter<W> {
     }
 
     pub fn finish(mut self, has_objective: bool, optimum: Option<i128>, refuted: bool) -> io::Result<W> {
-        self.write_str("output NONE;\n");
+        self.write_bytes(b"output NONE;\n");
         if refuted {
             match (has_objective, optimum) {
-                (false, _) => self.write_str("conclusion UNSAT : -1;\n"),
-                (true, None) => self.write_str("conclusion BOUNDS INF : -1 INF;\n"),
+                (false, _) => self.write_bytes(b"conclusion UNSAT : -1;\n"),
+                (true, None) => self.write_bytes(b"conclusion BOUNDS INF : -1 INF;\n"),
                 (true, Some(cost)) => {
-                    self.write_str(&format!("conclusion BOUNDS {cost} : -1 {cost};\n"));
+                    self.write_bytes(b"conclusion BOUNDS ");
+                    self.write_i128(cost);
+                    self.write_bytes(b" : -1 ");
+                    self.write_i128(cost);
+                    self.write_bytes(b";\n");
                 }
             }
         } else {
-            self.write_str("conclusion NONE;\n");
+            self.write_bytes(b"conclusion NONE;\n");
         }
-        self.write_str("end pseudo-Boolean proof;\n");
+        self.write_bytes(b"end pseudo-Boolean proof;\n");
+        self.drain();
         if let Some(err) = self.error {
             return Err(err);
         }
-        self.out.flush()?;
-        self.out.into_inner().map_err(|e| e.into_error())
+        self.sink.flush()?;
+        Ok(self.sink)
     }
 }
 
@@ -263,7 +354,10 @@ struct WorkingConstraint {
     active: Vec<usize>,
     degree: u128,
     ops: Vec<PolOp>,
+    big_nums: Vec<u128>,
     trace: bool,
+    r_terms_buf: Vec<(u128, u32)>,
+    r_weaken_buf: Vec<(u32, u128, bool)>,
 }
 
 impl WorkingConstraint {
@@ -273,7 +367,32 @@ impl WorkingConstraint {
             active: Vec::new(),
             degree: 0,
             ops: Vec::new(),
+            big_nums: Vec::new(),
             trace,
+            r_terms_buf: Vec::new(),
+            r_weaken_buf: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_mul(&mut self, m: u128) {
+        if let Ok(v) = u64::try_from(m) {
+            self.ops.push(PolOp::Mul(v));
+        } else {
+            let idx = self.big_nums.len() as u32;
+            self.big_nums.push(m);
+            self.ops.push(PolOp::MulBig(idx));
+        }
+    }
+
+    #[inline]
+    fn push_div(&mut self, d: u128) {
+        if let Ok(v) = u64::try_from(d) {
+            self.ops.push(PolOp::Div(v));
+        } else {
+            let idx = self.big_nums.len() as u32;
+            self.big_nums.push(d);
+            self.ops.push(PolOp::DivBig(idx));
         }
     }
 
@@ -284,6 +403,7 @@ impl WorkingConstraint {
         self.active.clear();
         self.degree = 0;
         self.ops.clear();
+        self.big_nums.clear();
     }
 
     fn load(&mut self, c: &PbConstraint) {
@@ -344,11 +464,15 @@ impl WorkingConstraint {
         };
         self.degree = self.degree.saturating_sub(amount);
         if self.trace {
-            self.ops.push(PolOp::Lit(lit ^ 1));
-            if amount > 1 {
-                self.ops.push(PolOp::Mul(amount));
+            if new_mag == 0 {
+                self.ops.push(PolOp::Weaken(v as u32));
+            } else {
+                self.ops.push(PolOp::Lit(lit ^ 1));
+                if amount > 1 {
+                    self.push_mul(amount);
+                }
+                self.ops.push(PolOp::Add);
             }
-            self.ops.push(PolOp::Add);
         }
     }
 
@@ -384,7 +508,7 @@ impl WorkingConstraint {
         }
         self.degree = ceil_div(self.degree, div);
         if self.trace {
-            self.ops.push(PolOp::Div(div));
+            self.push_div(div);
         }
     }
 
@@ -425,39 +549,43 @@ impl WorkingConstraint {
     ) {
         let b = pivot_coeff_in_r;
         // 1) Construir R' debilitando literales no falsificados antes de `limit` (salvo `pivot_lit`)
-        //    módulo `b`, luego dividiendo por `b` y saturando.
-        let mut r_terms: Vec<(u128, u32)> = Vec::with_capacity(reason.terms.len());
+        //    módulo `b`, luego dividiendo por `b`.
+        self.r_terms_buf.clear();
+        self.r_weaken_buf.clear();
         let mut r_deg = reason.degree;
-        let mut r_weaken: Vec<(u32, u128)> = Vec::new();
-        for &(w, lit) in &reason.terms {
-            if lit == pivot_lit {
-                r_terms.push((w, lit));
-                continue;
-            }
-            let v = (lit >> 1) as usize;
-            let falsified = vals[lit as usize] == -1 && assign_pos[v] < limit;
-            if !falsified && b > 1 {
-                let rem = w % b;
-                if rem != 0 {
-                    r_weaken.push((lit ^ 1, rem));
-                    r_deg = r_deg.saturating_sub(rem);
-                    let remain = w - rem;
-                    if remain > 0 {
-                        r_terms.push((remain, lit));
-                    }
+        if b > 1 {
+            for &(w, lit) in &reason.terms {
+                if lit == pivot_lit {
+                    self.r_terms_buf.push((w, lit));
                     continue;
                 }
+                let v = (lit >> 1) as usize;
+                let falsified = vals[lit as usize] == -1 && assign_pos[v] < limit;
+                if !falsified {
+                    let rem = w % b;
+                    if rem != 0 {
+                        let remain = w - rem;
+                        r_deg = r_deg.saturating_sub(rem);
+                        if self.trace {
+                            self.r_weaken_buf.push((lit ^ 1, rem, remain == 0));
+                        }
+                        if remain > 0 {
+                            self.r_terms_buf.push((remain, lit));
+                        }
+                        continue;
+                    }
+                }
+                self.r_terms_buf.push((w, lit));
             }
-            r_terms.push((w, lit));
-        }
-        if b > 1 {
-            for (w, _) in &mut r_terms {
+            for (w, _) in &mut self.r_terms_buf {
                 *w = ceil_div(*w, b);
             }
             r_deg = ceil_div(r_deg, b);
+        } else {
+            self.r_terms_buf.extend_from_slice(&reason.terms);
         }
         // Protección anti-overflow en `u128` antes de sumar `a * R'`.
-        let max_r = r_terms.iter().map(|&(w, _)| w).max().unwrap_or(1).max(r_deg);
+        let max_r = self.r_terms_buf.iter().map(|&(w, _)| w).max().unwrap_or(1).max(r_deg);
         let mut a = pivot_coeff_in_w;
         if a.saturating_mul(max_r) > (1_u128 << 110) || self.max_coeff() > COEFF_SOFT_CAP {
             let div = (a >> 48).max(self.max_coeff() >> 52).max(2);
@@ -468,27 +596,33 @@ impl WorkingConstraint {
                 return;
             }
         }
-        // 2) Emitir `R'` en `ops` y multiplicar por `a`.
+        // 2) Emitir `R'` en `ops` (usando `x_v w` en eliminaciones completas `w < b`).
         if self.trace {
             self.ops.push(PolOp::Id(reason.proof_id));
-            for (wlit, amt) in r_weaken {
-                self.ops.push(PolOp::Lit(wlit));
-                if amt > 1 {
-                    self.ops.push(PolOp::Mul(amt));
+            for i in 0..self.r_weaken_buf.len() {
+                let (wlit, amt, full_drop) = self.r_weaken_buf[i];
+                if full_drop {
+                    self.ops.push(PolOp::Weaken(wlit >> 1));
+                } else {
+                    self.ops.push(PolOp::Lit(wlit));
+                    if amt > 1 {
+                        self.push_mul(amt);
+                    }
+                    self.ops.push(PolOp::Add);
                 }
-                self.ops.push(PolOp::Add);
             }
             if b > 1 {
-                self.ops.push(PolOp::Div(b));
+                self.push_div(b);
             }
             if a > 1 {
-                self.ops.push(PolOp::Mul(a));
+                self.push_mul(a);
             }
             self.ops.push(PolOp::Add);
         }
         // 3) Sumar `a * R'` en `self` con cancelación exacta `k*x + k*~x = k`.
         let mut new_deg = self.degree as i128 + (a * r_deg) as i128;
-        for (w_r, lit) in r_terms {
+        for idx in 0..self.r_terms_buf.len() {
+            let (w_r, lit) = self.r_terms_buf[idx];
             let add_mag = a * w_r;
             let v = (lit >> 1) as usize;
             let cur = self.coeffs[v];
@@ -586,6 +720,8 @@ struct CpSolver {
     cleanup_step: u64,
     learned_count: usize,
     work: WorkingConstraint,
+    asserting_buf: Vec<(usize, u128)>,
+    lbd_buf: Vec<usize>,
 }
 
 impl CpSolver {
@@ -612,6 +748,8 @@ impl CpSolver {
             cleanup_step: INIT_CLEANUP_CONFLICTS,
             learned_count: 0,
             work: WorkingConstraint::new(vars, trace),
+            asserting_buf: Vec::new(),
+            lbd_buf: Vec::new(),
         }
     }
 
@@ -801,7 +939,7 @@ impl CpSolver {
         if sum_all < self.work.degree {
             self.work.weaken_all_to_contradiction();
             if let Some(log) = proof.as_deref_mut() {
-                log.emit_pol(&self.work.ops);
+                log.emit_pol(&self.work.ops, &self.work.big_nums);
             }
             self.root_unsat = true;
             return None;
@@ -819,14 +957,14 @@ impl CpSolver {
                     if total_w < deg {
                         self.work.weaken_all_to_contradiction();
                         if let Some(log) = proof.as_deref_mut() {
-                            log.emit_pol(&self.work.ops);
+                            log.emit_pol(&self.work.ops, &self.work.big_nums);
                         }
                         self.root_unsat = true;
                         return None;
                     }
                     let lbd = self.compute_lbd(&terms);
                     let pid = if let Some(log) = proof.as_deref_mut() {
-                        log.emit_pol(&self.work.ops)
+                        log.emit_pol(&self.work.ops, &self.work.big_nums)
                     } else {
                         0
                     };
@@ -847,7 +985,7 @@ impl CpSolver {
                 // Todos los literales del trail han sido resueltos: contradicción global en nivel 0.
                 self.work.weaken_all_to_contradiction();
                 if let Some(log) = proof.as_deref_mut() {
-                    log.emit_pol(&self.work.ops);
+                    log.emit_pol(&self.work.ops, &self.work.big_nums);
                 }
                 self.root_unsat = true;
                 return None;
@@ -877,7 +1015,7 @@ impl CpSolver {
                 let deg = self.work.degree;
                 let lbd = self.compute_lbd(&terms);
                 let pid = if let Some(log) = proof.as_deref_mut() {
-                    log.emit_pol(&self.work.ops)
+                    log.emit_pol(&self.work.ops, &self.work.big_nums)
                 } else {
                     0
                 };
@@ -889,22 +1027,24 @@ impl CpSolver {
                 return Some(bt);
             }
             self.constraints[reason_cid].used = true;
-            // Buscar el coeficiente `b` de `q` en su razón `reason_cid`.
+            // Buscar el coeficiente `b` de `q` en su razón `reason_cid` sin clonar la restricción.
             let b = self.constraints[reason_cid].terms.iter()
                 .find(|&&(_, lit)| lit == q)
                 .map(|&(w, _)| w)
                 .expect("La razon siempre contiene el literal propagado");
-            let reason_clone = self.constraints[reason_cid].clone();
-            for &(_, lit) in &reason_clone.terms {
+            let rlen = self.constraints[reason_cid].terms.len();
+            for ti in 0..rlen {
+                let lit = self.constraints[reason_cid].terms[ti].1;
                 self.bump_var((lit >> 1) as usize);
             }
-            self.work.resolve_with_reason(&reason_clone, q, a, b, &self.vals, &self.assign_pos, p);
+            let reason_ref = &self.constraints[reason_cid];
+            self.work.resolve_with_reason(reason_ref, q, a, b, &self.vals, &self.assign_pos, p);
             // Comprobar contradicción global temprana (`sum_coeffs < degree`).
             let sum_now: u128 = self.work.active.iter().map(|&u| self.work.coeffs[u].unsigned_abs()).sum();
             if sum_now < self.work.degree {
                 self.work.weaken_all_to_contradiction();
                 if let Some(log) = proof.as_deref_mut() {
-                    log.emit_pol(&self.work.ops);
+                    log.emit_pol(&self.work.ops, &self.work.big_nums);
                 }
                 self.root_unsat = true;
                 return None;
@@ -914,17 +1054,17 @@ impl CpSolver {
 
     /// Comprueba si `work` es asertiva al desasignar todo lo que está por encima de algún `bt_level < cur_lvl`.
     /// Devuelve `Some(bt_level)` con el menor nivel donde `work` ya propaga (o entra en conflicto).
-    fn check_asserting(&self, cur_lvl: usize, limit: usize) -> Option<usize> {
+    fn check_asserting(&mut self, cur_lvl: usize, limit: usize) -> Option<usize> {
         // Primero comprobar si al quitar TODO el nivel `cur_lvl`, `work` propaga o entra en conflicto.
         let mut lhs_below_cur: i128 = 0;
         let mut max_coeff_at_or_above: u128 = 0;
-        let mut falsified_levels: Vec<(usize, u128)> = Vec::new();
+        self.asserting_buf.clear();
         for &v in &self.work.active {
             let Some((w, lit)) = self.work.lit_of(v) else { continue };
             let assigned_here = self.vals[lit as usize] != 0 && self.assign_pos[v] < limit;
             if assigned_here && self.levels[v] < cur_lvl {
                 if self.vals[lit as usize] == -1 {
-                    falsified_levels.push((self.levels[v], w));
+                    self.asserting_buf.push((self.levels[v], w));
                 } else {
                     lhs_below_cur += w as i128;
                 }
@@ -940,22 +1080,22 @@ impl CpSolver {
         }
         // Es asertiva (o incluso conflictiva debajo de `cur_lvl`)!
         // Encontrar el nivel más bajo `bt < cur_lvl` donde sigue propagando o entrando en conflicto.
-        falsified_levels.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        let mut bt = falsified_levels.first().map_or(0, |&(lvl, _)| lvl);
+        self.asserting_buf.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut bt = self.asserting_buf.first().map_or(0, |&(lvl, _)| lvl);
         // Intentar bajar `bt` aún más mientras `slack < max_unassigned_coeff`.
         let mut slack = slack_below_cur;
         let mut max_free = max_coeff_at_or_above;
         let mut idx = 0;
-        while idx < falsified_levels.len() {
-            let lvl = falsified_levels[idx].0;
+        while idx < self.asserting_buf.len() {
+            let lvl = self.asserting_buf[idx].0;
             if lvl == 0 {
                 break;
             }
             let mut next_slack = slack;
             let mut next_max = max_free;
             let mut j = idx;
-            while j < falsified_levels.len() && falsified_levels[j].0 == lvl {
-                let w = falsified_levels[j].1;
+            while j < self.asserting_buf.len() && self.asserting_buf[j].0 == lvl {
+                let w = self.asserting_buf[j].1;
                 next_slack += w as i128;
                 next_max = next_max.max(w);
                 j += 1;
@@ -964,7 +1104,7 @@ impl CpSolver {
                 slack = next_slack;
                 max_free = next_max;
                 idx = j;
-                bt = if idx < falsified_levels.len() { falsified_levels[idx].0 } else { 0 };
+                bt = if idx < self.asserting_buf.len() { self.asserting_buf[idx].0 } else { 0 };
             } else {
                 break;
             }
@@ -972,16 +1112,17 @@ impl CpSolver {
         Some(bt)
     }
 
-    fn compute_lbd(&self, terms: &[(u128, u32)]) -> u32 {
-        let mut lvls: Vec<usize> = terms.iter()
-            .filter_map(|&(_, lit)| {
-                let v = (lit >> 1) as usize;
-                (self.vals[lit as usize] != 0 && self.levels[v] > 0).then_some(self.levels[v])
-            })
-            .collect();
-        lvls.sort_unstable();
-        lvls.dedup();
-        lvls.len().max(1) as u32
+    fn compute_lbd(&mut self, terms: &[(u128, u32)]) -> u32 {
+        self.lbd_buf.clear();
+        for &(_, lit) in terms {
+            let v = (lit >> 1) as usize;
+            if self.vals[lit as usize] != 0 && self.levels[v] > 0 {
+                self.lbd_buf.push(self.levels[v]);
+            }
+        }
+        self.lbd_buf.sort_unstable();
+        self.lbd_buf.dedup();
+        self.lbd_buf.len().max(1) as u32
     }
 
     fn reduce_database<W: Write>(&mut self, mut proof: Option<&mut OpbProofWriter<W>>) {
@@ -1763,6 +1904,47 @@ fn build_dual_certificate(
     })
 }
 
+fn try_scale_dual_certificate(
+    solver: &CpSolver,
+    orig_cids: &[usize],
+    obj_coeff: &[i128],
+    obj_const: i128,
+    is_fixed: &[bool],
+    fixed_val: &[bool],
+    lambdas: &[f64],
+    denom: u128,
+) -> Option<DualCertificate> {
+    let scale = denom as f64;
+    let mut mults: Vec<(usize, u128)> = Vec::new();
+    let mut g = denom;
+    for (&cid, &lam) in orig_cids.iter().zip(lambdas) {
+        if !lam.is_finite() || lam <= 0.0 {
+            continue;
+        }
+        let scaled = (lam * scale).round();
+        if !scaled.is_finite() || scaled >= (1_u128 << 56) as f64 {
+            return None;
+        }
+        if scaled > 0.0 {
+            let m = scaled as u128;
+            g = gcd_u128(g, m);
+            mults.push((cid, m));
+        }
+    }
+    if mults.is_empty() {
+        return None;
+    }
+    let eff_denom = denom / g;
+    if g > 1 {
+        for (_, m) in &mut mults {
+            *m /= g;
+        }
+    }
+    build_dual_certificate(
+        solver, &mults, eff_denom, obj_coeff, obj_const, is_fixed, fixed_val,
+    )
+}
+
 /// Certifica en aritmética entera exacta (`i128`, cero coma flotante) un vector de multiplicadores
 /// duales no negativos `lambdas[i] >= 0` (uno por restricción en `orig_cids`).
 ///
@@ -1789,30 +1971,11 @@ fn certify_dual_multipliers(
 
     // Elegir escala inicial segura que evite desbordamiento de `i128`, reduciendo si hiciera falta.
     let mut denom: u128 = 1 << 20;
-    let mut mults: Vec<(usize, u128)> = Vec::new();
     while denom >= 1 {
-        let scale = denom as f64;
-        let mut overflow = false;
-        mults.clear();
-        for (&cid, &lam) in orig_cids.iter().zip(lambdas) {
-            if !lam.is_finite() || lam <= 0.0 {
-                continue;
-            }
-            let scaled = (lam * scale).round();
-            if !scaled.is_finite() || scaled >= (1_u128 << 56) as f64 {
-                overflow = true;
-                break;
-            }
-            if scaled > 0.0 {
-                mults.push((cid, scaled as u128));
-            }
-        }
-        if !overflow && !mults.is_empty() {
-            if let Some(cert) = build_dual_certificate(
-                solver, &mults, denom, obj_coeff, obj_const, is_fixed, fixed_val,
-            ) {
-                return Some(cert);
-            }
+        if let Some(cert) = try_scale_dual_certificate(
+            solver, orig_cids, obj_coeff, obj_const, is_fixed, fixed_val, lambdas, denom,
+        ) {
+            return Some(cert);
         }
         if denom == 1 {
             break;
@@ -1870,16 +2033,35 @@ fn inject_dual_cut<W: Write>(
     }
 
     let trace = proof.is_some();
+    let mut big_nums: Vec<u128> = Vec::new();
+    let push_mul = |ops: &mut Vec<PolOp>, big: &mut Vec<u128>, m: u128| {
+        if let Ok(v) = u64::try_from(m) {
+            ops.push(PolOp::Mul(v));
+        } else {
+            let idx = big.len() as u32;
+            big.push(m);
+            ops.push(PolOp::MulBig(idx));
+        }
+    };
+    let push_div = |ops: &mut Vec<PolOp>, big: &mut Vec<u128>, d: u128| {
+        if let Ok(v) = u64::try_from(d) {
+            ops.push(PolOp::Div(v));
+        } else {
+            let idx = big.len() as u32;
+            big.push(d);
+            ops.push(PolOp::DivBig(idx));
+        }
+    };
     let mut ops: Vec<PolOp> = if trace {
         let mut ops = Vec::with_capacity(2 + 3 * cert.multipliers.len() + 6);
         ops.push(PolOp::Id(soli_id));
         if cert.denom > 1 {
-            ops.push(PolOp::Mul(cert.denom));
+            push_mul(&mut ops, &mut big_nums, cert.denom);
         }
         for &(cid, l_i) in &cert.multipliers {
             ops.push(PolOp::Id(solver.constraints[cid].proof_id));
             if l_i > 1 {
-                ops.push(PolOp::Mul(l_i));
+                push_mul(&mut ops, &mut big_nums, l_i);
             }
             ops.push(PolOp::Add);
         }
@@ -1903,7 +2085,7 @@ fn inject_dual_cut<W: Write>(
             }
             deg = ceil_div(deg, g);
             if trace {
-                ops.push(PolOp::Div(g));
+                push_div(&mut ops, &mut big_nums, g);
             }
         }
     }
@@ -1928,7 +2110,7 @@ fn inject_dual_cut<W: Write>(
         }
         deg = ceil_div(deg, div);
         if trace {
-            ops.push(PolOp::Div(div));
+            push_div(&mut ops, &mut big_nums, div);
         }
         let mut sat2 = false;
         for (w, _) in &mut terms {
@@ -1944,7 +2126,7 @@ fn inject_dual_cut<W: Write>(
 
     terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let pid = if let Some(log) = proof.as_deref_mut() {
-        log.emit_pol(&ops)
+        log.emit_pol(&ops, &big_nums)
     } else {
         0
     };
@@ -2645,7 +2827,7 @@ pub fn solve_opb<W: Write>(
         }
         let pid = if let Some(log) = proof.as_deref_mut() {
             if needs_sat {
-                log.emit_pol(&[PolOp::Id(orig_id), PolOp::Sat])
+                log.emit_pol(&[PolOp::Id(orig_id), PolOp::Sat], &[])
             } else {
                 orig_id
             }
@@ -2720,7 +2902,7 @@ pub fn solve_opb<W: Write>(
             let (terms, deg, needs_sat) = normalize_raw(&neg_obj, target_deg, vars);
             let pid = if let Some(log) = proof.as_deref_mut() {
                 if needs_sat && deg > 0 {
-                    log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat])
+                    log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat], &[])
                 } else {
                     soli_id
                 }
@@ -2782,7 +2964,7 @@ pub fn solve_opb<W: Write>(
                 let (terms, deg, needs_sat) = normalize_raw(&neg_obj, target_deg, vars);
                 let pid = if let Some(log) = proof.as_deref_mut() {
                     if needs_sat && deg > 0 {
-                        log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat])
+                        log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat], &[])
                     } else {
                         soli_id
                     }

@@ -17,10 +17,35 @@ pub enum ProofCheck {
 }
 
 // Se pregunta antes de buscar: no tiene sentido gastar horas en un UNSAT que no se podra comprobar.
+// Localiza el ejecutable en PATH sin lanzar un subproceso `veripb --version` en cada llamada.
 pub fn ensure_available() -> Result<(), String> {
-    Command::new(VERIFIER).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|error| {
-        format!("No se pudo ejecutar {VERIFIER} ({error}). Instalalo como indica el README, seccion Instalacion, o usa --no-verify para aceptar un UNSAT sin certificado")
-    })
+    let found = std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            #[cfg(windows)]
+            let names: [&str; 4] = ["veripb.exe", "veripb.cmd", "veripb.bat", "veripb"];
+            #[cfg(not(windows))]
+            let names: [&str; 1] = [VERIFIER];
+            names.iter().any(|name| {
+                let candidate = dir.join(name);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    candidate.metadata().is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                }
+                #[cfg(not(unix))]
+                {
+                    candidate.is_file()
+                }
+            })
+        })
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(format!(
+            "No se pudo ejecutar {VERIFIER} (no encontrado en PATH). Instalalo como indica el README, seccion Instalacion, o usa --no-verify para aceptar un UNSAT sin certificado"
+        ))
+    }
 }
 
 fn read_all(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -46,6 +71,7 @@ fn run_veripb(
         .map_err(|error| format!("No se pudo ejecutar {VERIFIER}: {error}"))?;
     let stdout = read_all(child.stdout.take().expect("stdout con pipe"));
     let stderr = read_all(child.stderr.take().expect("stderr con pipe"));
+    let mut poll_ms = 1_u64;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
@@ -55,7 +81,8 @@ fn run_veripb(
             let _ = child.wait();
             return Ok(ProofCheck::Stopped);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(20);
     };
     let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
     if status.success() && stdout.lines().chain(stderr.lines()).any(|line| line.trim() == accepted) {
