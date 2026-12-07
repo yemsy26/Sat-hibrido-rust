@@ -169,3 +169,101 @@ fn eight_queens_is_solved_and_its_model_checked() {
     let queens = stdout.lines().find(|line| line.starts_with("v ")).unwrap().split_whitespace().filter(|token| token.starts_with('x')).count();
     assert_eq!(queens, N as usize);
 }
+
+fn generate_knapsack(items: usize, seed: u64, correlated: bool) -> (String, Vec<i64>, Vec<i64>, i64, i64) {
+    let mut next = generator(seed);
+    let mut weights = Vec::with_capacity(items);
+    let mut values = Vec::with_capacity(items);
+    for _ in 0..items {
+        let w = 10 + next(91) as i64;
+        let v = if correlated { w + 10 + next(11) as i64 } else { 10 + next(91) as i64 };
+        weights.push(w);
+        values.push(v);
+    }
+    let cap: i64 = weights.iter().sum::<i64>() / 2;
+    let mut dp = vec![0i64; cap as usize + 1];
+    for (&w, &v) in weights.iter().zip(&values) {
+        let wu = w as usize;
+        for c in (wu..=cap as usize).rev() {
+            let cand = dp[c - wu] + v;
+            if cand > dp[c] {
+                dp[c] = cand;
+            }
+        }
+    }
+    let opt = -dp[cap as usize];
+    let mut text = String::from("min: ");
+    for (i, &v) in values.iter().enumerate() {
+        text.push_str(&format!("-{v} x{} ", i + 1));
+    }
+    text.push_str(";\n");
+    for (i, &w) in weights.iter().enumerate() {
+        text.push_str(&format!("-{w} x{} ", i + 1));
+    }
+    text.push_str(&format!(">= -{cap} ;\n"));
+    (text, weights, values, cap, opt)
+}
+
+fn parse_json_i64_field(line: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\":");
+    let rest = line.split_once(&needle)?.1.trim_start();
+    let end = rest.find([',', '}'])?;
+    rest[..end].trim().parse().ok()
+}
+
+fn parse_json_model(line: &str) -> Vec<i32> {
+    let rest = line.split_once("\"model\":[").expect("sin model en JSON").1;
+    let body = rest.split_once(']').expect("sin cierre de model").0;
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    body.split(',').map(|tok| tok.trim().parse::<i32>().unwrap()).collect()
+}
+
+#[test]
+fn large_knapsack_reaches_under_one_percent_gap_in_seconds() {
+    let scratch = Scratch::new("kp_large");
+    for &(label, items, seed, correlated) in &[
+        ("kp120_uncorr.opb", 120usize, 0x1234_5678_9abc_def1u64, false),
+        ("kp150_corr.opb", 150usize, 0xfedc_ba98_7654_3211u64, true),
+    ] {
+        let (text, weights, values, cap, opt) = generate_knapsack(items, seed, correlated);
+        let input = scratch.file(label, &text);
+        let output = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "3"]);
+        let code = output.status.code();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(matches!(code, Some(30 | 124)), "{label}: codigo inesperado {code:?}\n{stdout}\n{stderr}");
+        let last = stdout.lines().last().expect("sin salida JSON");
+        let cost = parse_json_i64_field(last, "cost").expect("sin cost en JSON");
+        let model = parse_json_model(last);
+        assert_eq!(model.len(), items, "{label}: longitud de modelo incorrecta");
+        let mut total_w = 0i64;
+        let mut total_cost = 0i64;
+        for &lit in &model {
+            if lit > 0 {
+                let idx = lit as usize - 1;
+                total_w += weights[idx];
+                total_cost -= values[idx];
+            }
+        }
+        assert!(total_w <= cap, "{label}: modelo excede capacidad ({total_w} > {cap})");
+        assert_eq!(total_cost, cost, "{label}: coste JSON no coincide con modelo");
+        assert!(cost >= opt, "{label}: coste {cost} mejor que el optimo exacto {opt}");
+        let gap_pct = (cost - opt) as f64 / (opt.abs() as f64) * 100.0;
+        assert!(gap_pct < 1.0, "{label}: hueco {gap_pct:.3}% >= 1% (cost={cost}, opt={opt})");
+    }
+}
+
+#[test]
+fn small_knapsack_still_proves_exact_optimum() {
+    let scratch = Scratch::new("kp_small_opt");
+    let (text, _, _, _, opt) = generate_knapsack(16, 0x55aa_1122_3344_5566, false);
+    let input = scratch.file("kp16.opb", &text);
+    let output = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "15"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(30), "{stdout}\n{stderr}");
+    let last = stdout.lines().last().expect("sin salida JSON");
+    assert_eq!(parse_json_i64_field(last, "cost"), Some(opt), "{last}");
+}

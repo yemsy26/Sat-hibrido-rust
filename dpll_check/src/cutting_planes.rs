@@ -1092,6 +1092,507 @@ impl CpSolver {
     }
 }
 
+/// Estado incremental para heurística primal (voraz + reparación + búsqueda local 1-flip / 2-swap)
+/// ejecutada antes de la búsqueda de Planos de Corte en instancias OPB con objetivo.
+struct PrimalState<'a> {
+    vars: usize,
+    constraints: &'a [PbConstraint],
+    occ: &'a [Vec<(usize, u128)>],
+    obj_coeff: &'a [i128],
+    obj_const: i128,
+    fixed: &'a [Option<bool>],
+    assign: Vec<bool>,
+    /// `margin[cid] = lhs[cid] - degree[cid]`; factible si y solo si `>= 0`.
+    margin: Vec<i128>,
+    violated: usize,
+    cost: i128,
+}
+
+impl<'a> PrimalState<'a> {
+    fn new(
+        solver: &'a CpSolver,
+        obj_coeff: &'a [i128],
+        obj_const: i128,
+        fixed: &'a [Option<bool>],
+        init: Vec<bool>,
+    ) -> Self {
+        let vars = solver.vars;
+        let constraints = &solver.constraints;
+        let mut margin = Vec::with_capacity(constraints.len());
+        let mut violated = 0usize;
+        for c in constraints {
+            let mut lhs: i128 = 0;
+            for &(w, lit) in &c.terms {
+                let v = (lit >> 1) as usize;
+                let sat = init[v] == (lit & 1 == 0);
+                if sat {
+                    lhs = lhs.saturating_add(w as i128);
+                }
+            }
+            let m = lhs.saturating_sub(c.degree as i128);
+            if m < 0 {
+                violated += 1;
+            }
+            margin.push(m);
+        }
+        let mut cost = obj_const;
+        for v in 0..vars {
+            if init[v] {
+                cost = cost.saturating_add(obj_coeff[v]);
+            }
+        }
+        Self {
+            vars,
+            constraints,
+            occ: &solver.occ,
+            obj_coeff,
+            obj_const,
+            fixed,
+            assign: init,
+            margin,
+            violated,
+            cost,
+        }
+    }
+
+    fn reset(&mut self, init: &[bool]) {
+        self.assign.copy_from_slice(init);
+        self.violated = 0;
+        for (cid, c) in self.constraints.iter().enumerate() {
+            let mut lhs: i128 = 0;
+            for &(w, lit) in &c.terms {
+                let v = (lit >> 1) as usize;
+                let sat = self.assign[v] == (lit & 1 == 0);
+                if sat {
+                    lhs = lhs.saturating_add(w as i128);
+                }
+            }
+            let m = lhs.saturating_sub(c.degree as i128);
+            if m < 0 {
+                self.violated += 1;
+            }
+            self.margin[cid] = m;
+        }
+        let mut cost = self.obj_const;
+        for v in 0..self.vars {
+            if self.assign[v] {
+                cost = cost.saturating_add(self.obj_coeff[v]);
+            }
+        }
+        self.cost = cost;
+    }
+
+    #[inline]
+    fn flip_delta_cost(&self, v: usize) -> i128 {
+        if self.assign[v] {
+            -self.obj_coeff[v]
+        } else {
+            self.obj_coeff[v]
+        }
+    }
+
+    fn flip(&mut self, v: usize) {
+        let old_val = self.assign[v];
+        let old_lit = ((v as u32) << 1) | u32::from(!old_val);
+        let new_lit = old_lit ^ 1;
+        for &(cid, w) in &self.occ[old_lit as usize] {
+            let prev = self.margin[cid];
+            let next = prev.saturating_sub(w as i128);
+            if prev >= 0 && next < 0 {
+                self.violated += 1;
+            }
+            self.margin[cid] = next;
+        }
+        for &(cid, w) in &self.occ[new_lit as usize] {
+            let prev = self.margin[cid];
+            let next = prev.saturating_add(w as i128);
+            if prev < 0 && next >= 0 {
+                self.violated -= 1;
+            }
+            self.margin[cid] = next;
+        }
+        self.assign[v] = !old_val;
+        self.cost = self.cost.saturating_add(if !old_val {
+            self.obj_coeff[v]
+        } else {
+            -self.obj_coeff[v]
+        });
+    }
+
+    /// Comprueba en O(deg(v)) si voltear `v` mantiene todas las restricciones factibles.
+    #[inline]
+    fn flip_keeps_feasible(&self, v: usize) -> bool {
+        if self.violated != 0 || self.fixed[v].is_some() {
+            return false;
+        }
+        let old_lit = ((v as u32) << 1) | u32::from(!self.assign[v]);
+        for &(cid, w) in &self.occ[old_lit as usize] {
+            if self.margin[cid] < w as i128 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reparación voraz acotada: intenta reducir el déficit total de restricciones violadas.
+    fn repair(&mut self, stop: Option<&AtomicBool>) -> bool {
+        if self.violated == 0 {
+            return true;
+        }
+        let max_steps = (self.vars * 3).clamp(32, 2000);
+        let mut flips = vec![0u32; self.vars];
+        for step in 0..max_steps {
+            if self.violated == 0 {
+                return true;
+            }
+            if step & 31 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return false;
+            }
+            // Elegir la restricción más violada y evaluar las variables libres que la alivian.
+            let Some((target_cid, _)) = self
+                .margin
+                .iter()
+                .enumerate()
+                .filter(|&(_, &m)| m < 0)
+                .min_by_key(|&(_, &m)| m)
+            else {
+                return true;
+            };
+            let mut best_v: Option<usize> = None;
+            let mut best_score = f64::NEG_INFINITY;
+            for &(_, lit) in &self.constraints[target_cid].terms {
+                let v = (lit >> 1) as usize;
+                if self.fixed[v].is_some() {
+                    continue;
+                }
+                let lit_sat = self.assign[v] == (lit & 1 == 0);
+                if lit_sat {
+                    continue;
+                }
+                // Evaluar cambio neto en déficit total si volteamos `v`.
+                let old_lit = ((v as u32) << 1) | u32::from(!self.assign[v]);
+                let new_lit = old_lit ^ 1;
+                let mut deficit_gain: f64 = 0.0;
+                for &(cid, w) in &self.occ[new_lit as usize] {
+                    if self.margin[cid] < 0 {
+                        let def = (-self.margin[cid]) as f64;
+                        deficit_gain += (w as f64).min(def);
+                    }
+                }
+                for &(cid, w) in &self.occ[old_lit as usize] {
+                    let next = self.margin[cid].saturating_sub(w as i128);
+                    if next < 0 {
+                        let before_def = if self.margin[cid] < 0 { (-self.margin[cid]) as f64 } else { 0.0 };
+                        deficit_gain -= (-next) as f64 - before_def;
+                    }
+                }
+                if deficit_gain <= 0.0 {
+                    continue;
+                }
+                let penalty = self.flip_delta_cost(v).max(0) as f64;
+                let tabu = 1.0 + 0.5 * f64::from(flips[v]);
+                let score = deficit_gain / ((penalty + 1.0) * tabu);
+                if score > best_score {
+                    best_score = score;
+                    best_v = Some(v);
+                }
+            }
+            let Some(v) = best_v else {
+                break;
+            };
+            flips[v] = flips[v].saturating_add(1);
+            self.flip(v);
+        }
+        self.violated == 0
+    }
+
+    /// Añade codiciosamente variables favorables en el orden dado mientras siga factible.
+    fn greedy_pack(&mut self, order: &[usize]) {
+        if self.violated != 0 {
+            return;
+        }
+        for &v in order {
+            if self.fixed[v].is_some() {
+                continue;
+            }
+            if self.flip_delta_cost(v) < 0 && self.flip_keeps_feasible(v) {
+                self.flip(v);
+            }
+        }
+    }
+
+    /// Búsqueda local determinista acotada: 1-flip, 2-swap y 1-drop + rellenado voraz.
+    fn local_search(
+        &mut self,
+        ratio_order: &[usize],
+        stop: Option<&AtomicBool>,
+        steps: &mut usize,
+    ) {
+        const MAX_STEPS: usize = 250_000;
+        if self.violated != 0 {
+            return;
+        }
+        // 1-flip exhaustivo inicial en orden de ratio.
+        self.greedy_pack(ratio_order);
+
+        // Bucle 2-swap: sustituir una variable seleccionada (delta > 0) por una o más
+        // deseleccionadas (delta < 0) con ganancia neta negativa.
+        let max_candidates = self.vars.min(256);
+        let mut improved = true;
+        let mut rounds = 0usize;
+        while improved && rounds < 64 && *steps < MAX_STEPS {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return;
+            }
+            improved = false;
+            rounds += 1;
+            let mut in_vars: Vec<usize> = Vec::new();
+            let mut out_vars: Vec<usize> = Vec::new();
+            for &v in ratio_order {
+                if self.fixed[v].is_some() {
+                    continue;
+                }
+                let d = self.flip_delta_cost(v);
+                if d > 0 {
+                    in_vars.push(v);
+                } else if d < 0 {
+                    out_vars.push(v);
+                }
+            }
+            // Priorizar variables en la frontera (peor ratio entre seleccionadas, mejor entre libres).
+            in_vars.reverse();
+            in_vars.truncate(max_candidates);
+            out_vars.truncate(max_candidates);
+
+            'swap_round: for &u in &in_vars {
+                let du = self.flip_delta_cost(u);
+                if du <= 0 {
+                    continue;
+                }
+                for &v in &out_vars {
+                    *steps += 1;
+                    if *steps >= MAX_STEPS {
+                        break 'swap_round;
+                    }
+                    let dv = self.flip_delta_cost(v);
+                    if du + dv >= 0 {
+                        continue;
+                    }
+                    self.flip(u);
+                    self.flip(v);
+                    if self.violated == 0 {
+                        improved = true;
+                        // Aprovechar cualquier holgura sobrante con 1-flips rápidos.
+                        self.greedy_pack(ratio_order);
+                        break 'swap_round;
+                    }
+                    self.flip(v);
+                    self.flip(u);
+                }
+            }
+        }
+
+        // Perturbación ligera determinista: quitar 1 variable seleccionada cerca de la frontera
+        // y rellenar codiciosamente; conserva cualquier mejora estricta (ideal para mochilas).
+        if self.vars <= 1024 && *steps < MAX_STEPS {
+            let mut best_assign = self.assign.clone();
+            let mut best_cost = self.cost;
+            let mut in_boundary: Vec<usize> = ratio_order
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&v| self.fixed[v].is_none() && self.flip_delta_cost(v) > 0)
+                .take(self.vars.min(80))
+                .collect();
+            for u in in_boundary.drain(..) {
+                if *steps >= MAX_STEPS || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    break;
+                }
+                *steps += self.vars;
+                self.reset(&best_assign);
+                self.flip(u);
+                if self.violated != 0 {
+                    continue;
+                }
+                for &v in ratio_order {
+                    if v == u || self.fixed[v].is_some() {
+                        continue;
+                    }
+                    if self.flip_delta_cost(v) < 0 && self.flip_keeps_feasible(v) {
+                        self.flip(v);
+                    }
+                }
+                if self.violated == 0 && self.cost < best_cost {
+                    best_cost = self.cost;
+                    best_assign.copy_from_slice(&self.assign);
+                }
+            }
+            self.reset(&best_assign);
+        }
+    }
+
+    fn to_model(&self) -> Vec<bool> {
+        let mut model = vec![false; self.vars + 1];
+        model[1..=self.vars].copy_from_slice(&self.assign);
+        model
+    }
+}
+
+/// Busca una solución factible inicial de bajo coste antes de iniciar Planos de Corte.
+/// Devuelve `Some((model_1_indexed, cost))` verificado contra `problem`, o `None` si no logra
+/// una asignación factible dentro del presupuesto.
+fn find_initial_incumbent(
+    problem: &Problem,
+    solver: &CpSolver,
+    obj_terms: &[(i64, i32)],
+    stop: Option<&AtomicBool>,
+) -> Option<(Vec<bool>, i128)> {
+    let vars = solver.vars;
+    if vars == 0 || solver.constraints.is_empty() || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return None;
+    }
+
+    // Respetar asignaciones ya fijadas en nivel 0.
+    let mut fixed = vec![None; vars];
+    for v in 0..vars {
+        let val = solver.vals[v << 1];
+        if val == 1 {
+            fixed[v] = Some(true);
+        } else if val == -1 {
+            fixed[v] = Some(false);
+        }
+    }
+
+    // Coeficiente neto por variable y constante del objetivo.
+    let mut obj_coeff = vec![0i128; vars];
+    let mut obj_const: i128 = 0;
+    for &(c, lit) in obj_terms {
+        let v = lit.unsigned_abs() as usize - 1;
+        if v >= vars || c == 0 {
+            continue;
+        }
+        let ci = i128::from(c);
+        if lit > 0 {
+            obj_coeff[v] = obj_coeff[v].saturating_add(ci);
+        } else {
+            obj_coeff[v] = obj_coeff[v].saturating_sub(ci);
+            obj_const = obj_const.saturating_add(ci);
+        }
+    }
+
+    let favorable: Vec<bool> = (0..vars)
+        .map(|v| fixed[v].unwrap_or(obj_coeff[v] < 0))
+        .collect();
+    let safe_start: Vec<bool> = (0..vars)
+        .map(|v| fixed[v].unwrap_or(obj_coeff[v] >= 0))
+        .collect();
+
+    // Calcular ordenamientos voraces: por ratio mejora/consumo normalizado y por ganancia pura.
+    let mut state = PrimalState::new(solver, &obj_coeff, obj_const, &fixed, safe_start.clone());
+    let mut ratio_scores: Vec<(f64, u128, usize)> = Vec::with_capacity(vars);
+    let mut raw_ratio_scores: Vec<(f64, u128, usize)> = Vec::with_capacity(vars);
+    let mut gain_order: Vec<usize> = (0..vars).collect();
+    for v in 0..vars {
+        let gain = obj_coeff[v].unsigned_abs();
+        let fav = obj_coeff[v] < 0;
+        // Literal que deja de cumplirse al poner `v` en su valor favorable.
+        let lost_lit = ((v as u32) << 1) | u32::from(fav);
+        let mut norm_usage = 0.0_f64;
+        let mut raw_usage = 0.0_f64;
+        for &(cid, w) in &solver.occ[lost_lit as usize] {
+            let avail = state.margin[cid].max(1) as f64;
+            norm_usage += (w as f64) / avail;
+            raw_usage += w as f64;
+        }
+        let r_norm = if gain == 0 {
+            -1.0
+        } else if norm_usage <= 0.0 {
+            f64::INFINITY
+        } else {
+            (gain as f64) / norm_usage
+        };
+        let r_raw = if gain == 0 {
+            -1.0
+        } else if raw_usage <= 0.0 {
+            f64::INFINITY
+        } else {
+            (gain as f64) / raw_usage
+        };
+        ratio_scores.push((r_norm, gain, v));
+        raw_ratio_scores.push((r_raw, gain, v));
+    }
+    let cmp_desc = |a: &(f64, u128, usize), b: &(f64, u128, usize)| {
+        b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
+    };
+    ratio_scores.sort_unstable_by(cmp_desc);
+    raw_ratio_scores.sort_unstable_by(cmp_desc);
+    gain_order.sort_unstable_by(|&a, &b| {
+        obj_coeff[b]
+            .unsigned_abs()
+            .cmp(&obj_coeff[a].unsigned_abs())
+            .then_with(|| a.cmp(&b))
+    });
+    let ratio_order: Vec<usize> = ratio_scores.iter().map(|&(_, _, v)| v).collect();
+    let raw_ratio_order: Vec<usize> = raw_ratio_scores.iter().map(|&(_, _, v)| v).collect();
+
+    let mut best: Option<(Vec<bool>, i128)> = None;
+    let mut steps = 0usize;
+
+    let mut consider = |st: &mut PrimalState<'_>, refine: bool| {
+        if st.violated != 0 {
+            return;
+        }
+        if refine {
+            st.local_search(&ratio_order, stop, &mut steps);
+        }
+        if st.violated != 0 {
+            return;
+        }
+        let model = st.to_model();
+        if !opb::satisfies(problem, &model) {
+            return;
+        }
+        let cost = opb::evaluate(obj_terms, &model);
+        if best.as_ref().is_none_or(|&(_, prev)| cost < prev) {
+            best = Some((model, cost));
+        }
+    };
+
+    // Candidato 1: arranque seguro (opuesto al objetivo) + empaquetado por ratio normalizado.
+    if state.violated == 0 || state.repair(stop) {
+        state.greedy_pack(&ratio_order);
+        consider(&mut state, true);
+    }
+
+    // Candidato 2: arranque seguro + empaquetado por ratio bruto (si difiere del normalizado).
+    if raw_ratio_order != ratio_order && !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        state.reset(&safe_start);
+        if state.violated == 0 || state.repair(stop) {
+            state.greedy_pack(&raw_ratio_order);
+            consider(&mut state, true);
+        }
+    }
+
+    // Candidato 3: arranque seguro + empaquetado por ganancia pura (útil con ítems grandes).
+    if !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        state.reset(&safe_start);
+        if state.violated == 0 || state.repair(stop) {
+            state.greedy_pack(&gain_order);
+            consider(&mut state, true);
+        }
+    }
+
+    // Candidato 4: todo favorable + reparación voraz (útil cuando el arranque seguro es infactible).
+    if !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        state.reset(&favorable);
+        if state.violated == 0 || state.repair(stop) {
+            consider(&mut state, true);
+        }
+    }
+
+    best
+}
+
 /// Resuelve un problema OPB directamente mediante Planos de Corte (sin bit-blasting a CNF),
 /// emitiendo opcionalmente una prueba VeriPB 3.0.2 nativa (`veripb --opb`).
 pub fn solve_opb<W: Write>(
@@ -1163,6 +1664,54 @@ pub fn solve_opb<W: Write>(
     let Some(neg_obj) = neg_obj else {
         return (CpOutcome::Stopped { best: None }, solver.stats);
     };
+
+    // Propagar asignaciones forzadas en nivel 0 antes de la heurística inicial.
+    if let Some(confl) = solver.propagate() {
+        solver.analyze_and_learn(confl, proof.as_deref_mut());
+        if let Some(log) = proof.as_deref() {
+            solver.stats.proof_lines = log.lines();
+        }
+        return (CpOutcome::Unsat, solver.stats);
+    }
+
+    // Heurística inicial (voraz + búsqueda local acotada) antes de entrar a Planos de Corte.
+    if let Some((model, cost)) = find_initial_incumbent(problem, &solver, obj_terms, stop) {
+        if let Some(target_deg) = cost.checked_sub(1).and_then(i128::checked_neg) {
+            if let Some(cb) = on_improved.as_deref_mut() {
+                cb(cost);
+            }
+            for v in 0..vars {
+                solver.phases[v] = u8::from(!model[v + 1]);
+            }
+            best = Some((model.clone(), cost));
+            let soli_id = if let Some(log) = proof.as_deref_mut() {
+                log.emit_soli(&model, vars)
+            } else {
+                0
+            };
+            let (terms, deg, needs_sat) = normalize_raw(&neg_obj, target_deg, vars);
+            let pid = if let Some(log) = proof.as_deref_mut() {
+                if needs_sat && deg > 0 {
+                    log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat])
+                } else {
+                    soli_id
+                }
+            } else {
+                0
+            };
+            if deg > 0 {
+                if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
+                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                        if let Some(log) = proof.as_deref() {
+                            solver.stats.proof_lines = log.lines();
+                        }
+                        let (m, c) = best.unwrap();
+                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                    }
+                }
+            }
+        }
+    }
 
     loop {
         match solver.search(proof.as_deref_mut(), stop) {
