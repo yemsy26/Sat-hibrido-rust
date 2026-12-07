@@ -415,3 +415,171 @@ fn unsat_opb_with_core_returns_minimal_inconsistent_subset() {
     let sat_json = String::from_utf8_lossy(&sat_out.stdout);
     assert_eq!(parse_json_core(sat_json.trim()), None, "{sat_json}");
 }
+
+#[test]
+fn joint_dual_lower_bound_is_tight_on_set_cover_bin_packing_and_mkp() {
+    let scratch = Scratch::new("joint_dual");
+
+    // 1. Cobertura de conjuntos (Set Cover): 40 elementos, 50 conjuntos.
+    {
+        let mut next = generator(101);
+        let (n_elem, n_sets) = (40usize, 50usize);
+        let costs: Vec<i64> = (0..n_sets).map(|_| 10 + next(41) as i64).collect();
+        let mut text = String::from("min: ");
+        for (j, &c) in costs.iter().enumerate() {
+            text.push_str(&format!("+{c} x{} ", j + 1));
+        }
+        text.push_str(";\n");
+        for _ in 0..n_elem {
+            let k = 4 + next(4) as usize;
+            let mut chosen: Vec<usize> = (0..k * 2).map(|_| next(n_sets as u64) as usize).collect();
+            chosen.sort_unstable();
+            chosen.dedup();
+            chosen.truncate(k);
+            if chosen.is_empty() {
+                chosen.push(0);
+            }
+            for j in chosen {
+                text.push_str(&format!("+1 x{} ", j + 1));
+            }
+            text.push_str(">= 1 ;\n");
+        }
+        let problem = motor_core::opb::parse(&text).unwrap();
+        let root_lb = motor_core::cutting_planes::objective_lower_bound(&problem)
+            .expect("esperada cota dual conjunta en set cover");
+        let input = scratch.file("setcover.opb", &text);
+        let out = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "10"]);
+        assert_eq!(out.status.code(), Some(30), "{}", String::from_utf8_lossy(&out.stderr));
+        let last = String::from_utf8_lossy(&out.stdout);
+        let opt = parse_json_i64_field(last.trim(), "cost").unwrap() as i128;
+        assert!(root_lb <= opt, "set cover: root_lb ({root_lb}) > opt ({opt})");
+        let gap_pct = (opt - root_lb) as f64 / (opt.abs().max(1) as f64) * 100.0;
+        assert!(gap_pct < 10.0, "set cover: hueco {gap_pct:.2}% >= 10% (root_lb={root_lb}, opt={opt})");
+    }
+
+    // 2. Empaquetado de cajas (Bin Packing): 14 objetos, capacidad 100, 10 cajas (suma = 426 => opt >= 5).
+    {
+        let weights = [45i64, 42, 38, 37, 35, 33, 31, 29, 27, 25, 24, 22, 20, 18];
+        let (cap, n_bins) = (100i64, 10usize);
+        let n_items = weights.len();
+        let x = |i: usize, b: usize| i * n_bins + b + 1;
+        let y = |b: usize| n_items * n_bins + b + 1;
+        let mut text = String::from("min: ");
+        for b in 0..n_bins {
+            text.push_str(&format!("+1 x{} ", y(b)));
+        }
+        text.push_str(";\n");
+        for i in 0..n_items {
+            for b in 0..n_bins {
+                text.push_str(&format!("+1 x{} ", x(i, b)));
+            }
+            text.push_str("= 1 ;\n");
+        }
+        for b in 0..n_bins {
+            text.push_str(&format!("+{cap} x{} ", y(b)));
+            for (i, &w) in weights.iter().enumerate() {
+                text.push_str(&format!("-{w} x{} ", x(i, b)));
+            }
+            text.push_str(">= 0 ;\n");
+        }
+        let problem = motor_core::opb::parse(&text).unwrap();
+        let root_lb = motor_core::cutting_planes::objective_lower_bound(&problem)
+            .expect("esperada cota dual conjunta en bin packing");
+        let input = scratch.file("binpack.opb", &text);
+        let out = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "2"]);
+        assert!(matches!(out.status.code(), Some(30 | 124)));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let last = stdout.lines().last().unwrap();
+        let cost = parse_json_i64_field(last, "cost").expect("sin cost") as i128;
+        let lb = parse_json_i64_field(last, "lower_bound").expect("sin lower_bound") as i128;
+        assert!(root_lb >= 5 && root_lb <= cost, "bin packing: root_lb={root_lb}, cost={cost}");
+        assert!(lb >= 5 && lb <= cost, "bin packing JSON: lb={lb}, cost={cost}");
+        let gap_pct = (cost - lb) as f64 / (cost.abs().max(1) as f64) * 100.0;
+        assert!(gap_pct < 10.0, "bin packing: hueco {gap_pct:.2}% >= 10% (lb={lb}, cost={cost})");
+    }
+
+    // 3. Mochila multidimensional (MKP): 60 objetos x 6 dimensiones.
+    {
+        let mut next = generator(303);
+        let (n_items, n_dims) = (60usize, 6usize);
+        let values: Vec<i64> = (0..n_items).map(|_| 20 + next(81) as i64).collect();
+        let mut text = String::from("min: ");
+        for (j, &v) in values.iter().enumerate() {
+            text.push_str(&format!("-{v} x{} ", j + 1));
+        }
+        text.push_str(";\n");
+        for _ in 0..n_dims {
+            let ws: Vec<i64> = (0..n_items).map(|_| 5 + next(46) as i64).collect();
+            let cap = (ws.iter().sum::<i64>() as f64 * 0.45) as i64;
+            for (j, &w) in ws.iter().enumerate() {
+                text.push_str(&format!("-{w} x{} ", j + 1));
+            }
+            text.push_str(&format!(">= -{cap} ;\n"));
+        }
+        let input = scratch.file("mkp.opb", &text);
+        let out = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "2"]);
+        assert!(matches!(out.status.code(), Some(30 | 124)));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let last = stdout.lines().last().unwrap();
+        let cost = parse_json_i64_field(last, "cost").expect("sin cost") as i128;
+        let lb = parse_json_i64_field(last, "lower_bound").expect("sin lower_bound") as i128;
+        assert!(lb <= cost, "mkp: lb ({lb}) > cost ({cost})");
+        let gap_pct = (cost - lb) as f64 / (cost.abs().max(1) as f64) * 100.0;
+        assert!(gap_pct < 10.0, "mkp: hueco {gap_pct:.2}% >= 10% (lb={lb}, cost={cost})");
+    }
+}
+
+#[test]
+fn joint_dual_lower_bound_with_fixed_vars_never_exceeds_brute_force_optimum() {
+    let mut next = generator(0x9182_7364_55aa_cc33);
+    let mut checked = 0usize;
+    for round in 0..120 {
+        let variables = 4 + next(5);
+        // Semilla factible garantizada para asegurar alta cobertura de instancias multi-restriccion.
+        let witness = next(1 << variables) as u32;
+        let mut text = String::new();
+        let objective = random_terms(&mut next, variables);
+        text += &format!("min: {};\n", text_of(&objective));
+        let mut constraints: Vec<(Terms, u64, i64)> = Vec::new();
+        // Fijar 1 o 2 variables en nivel 0 consistentes con `witness`.
+        let n_fixed = 1 + next(2);
+        for _ in 0..n_fixed {
+            let v = 1 + next(variables) as i32;
+            let bit = ((witness >> (v as u32 - 1)) & 1) == 1;
+            let terms = vec![(1, if bit { v } else { -v })];
+            text += &format!("{} >= 1 ;\n", text_of(&terms));
+            constraints.push((terms, 0, 1));
+        }
+        for _ in 0..3 + next(5) {
+            let terms = random_terms(&mut next, variables);
+            let relation = next(3);
+            let w_val = sum(&terms, witness);
+            let degree = match relation {
+                0 => w_val - next(5) as i64, // >= satisfecho por witness
+                1 => w_val + next(5) as i64, // <= satisfecho por witness
+                _ => w_val,                  // = satisfecho por witness
+            };
+            text += &format!("{}{} {degree} ;\n", text_of(&terms), [">=", "<=", "="][relation as usize]);
+            constraints.push((terms, relation, degree));
+        }
+        for id in 1..=variables {
+            text += &format!("+1 x{id} +1 ~x{id} >= 1 ;\n");
+        }
+        let holds = |bits: u32| constraints.iter().all(|(terms, relation, degree)| match relation {
+            0 => sum(terms, bits) >= *degree,
+            1 => sum(terms, bits) <= *degree,
+            _ => sum(terms, bits) == *degree,
+        });
+        let opt = (0..1_u32 << variables)
+            .filter(|&b| holds(b))
+            .map(|b| i128::from(sum(&objective, b)))
+            .min()
+            .expect("witness garantiza factibilidad");
+        let problem = motor_core::opb::parse(&text).unwrap();
+        let lb = motor_core::cutting_planes::objective_lower_bound(&problem)
+            .expect("cota esperada en instancia factible");
+        assert!(lb <= opt, "ronda {round}: lower_bound {lb} > optimo real {opt}\n{text}");
+        checked += 1;
+    }
+    assert_eq!(checked, 120);
+}

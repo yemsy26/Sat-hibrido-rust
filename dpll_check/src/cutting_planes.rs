@@ -1641,6 +1641,594 @@ fn mul_div_ceil_sound(g: u128, r: u128, w: u128) -> Option<u128> {
     Some(base)
 }
 
+/// División entera exacta con redondeo hacia arriba (`ceil(n / d)`) para `d > 0`.
+#[inline]
+fn div_ceil_i128(n: i128, d: i128) -> Option<i128> {
+    debug_assert!(d > 0);
+    let q = n / d;
+    let r = n % d;
+    if r > 0 {
+        q.checked_add(1)
+    } else {
+        Some(q)
+    }
+}
+
+/// Certifica en aritmética entera exacta (`i128`, cero coma flotante) un vector de multiplicadores
+/// duales no negativos `lambdas[i] >= 0` (uno por restricción en `orig_cids`).
+///
+/// Escala los multiplicadores a enteros no negativos `l_i = round(lambdas[i] * D)` con denominador
+/// común entero `D > 0` y evalúa exactamente:
+/// `D * obj(x) - sum_i l_i * (lhs_i(x) - d_i) >= N`, devolviendo `Some(ceil(N / D))`.
+///
+/// Garantía matemática: para cualquier `lambdas >= 0` (incluso inexactos o ruidosos), el valor
+/// devuelto jamás excede el coste óptimo entero del problema original.
+fn certify_dual_multipliers(
+    solver: &CpSolver,
+    orig_cids: &[usize],
+    obj_coeff: &[i128],
+    obj_const: i128,
+    is_fixed: &[bool],
+    fixed_val: &[bool],
+    lambdas: &[f64],
+) -> Option<i128> {
+    let vars = solver.vars;
+    let mut max_lambda = 0.0_f64;
+    for &lam in lambdas {
+        if lam.is_finite() && lam > max_lambda {
+            max_lambda = lam;
+        }
+    }
+    if max_lambda <= 0.0 {
+        return None;
+    }
+
+    // Elegir escala inicial segura que evite desbordamiento de `i128`, reduciendo si hiciera falta.
+    let mut denom: i128 = 1 << 20;
+    while denom >= 1 {
+        let mut ok = true;
+        let mut a = vec![0i128; vars];
+        let mut k_dual: i128 = 0;
+        let scale = denom as f64;
+        let mut any_nonzero = false;
+
+        for (&cid, &lam) in orig_cids.iter().zip(lambdas) {
+            if !lam.is_finite() || lam <= 0.0 {
+                continue;
+            }
+            let scaled = (lam * scale).round();
+            if !scaled.is_finite() || scaled <= 0.0 || scaled >= (1_u128 << 62) as f64 {
+                if scaled >= (1_u128 << 62) as f64 {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            let l_int = scaled as i128;
+            if l_int <= 0 {
+                continue;
+            }
+            any_nonzero = true;
+            let c = &solver.constraints[cid];
+            let mut neg_sum: i128 = 0;
+            for &(w, lit) in &c.terms {
+                let Ok(wi) = i128::try_from(w) else {
+                    ok = false;
+                    break;
+                };
+                let Some(lw) = l_int.checked_mul(wi) else {
+                    ok = false;
+                    break;
+                };
+                let v = (lit >> 1) as usize;
+                if lit & 1 == 0 {
+                    match a[v].checked_add(lw) {
+                        Some(val) => a[v] = val,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    match a[v].checked_sub(lw) {
+                        Some(val) => a[v] = val,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    match neg_sum.checked_add(wi) {
+                        Some(val) => neg_sum = val,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let Ok(di) = i128::try_from(c.degree) else {
+                ok = false;
+                break;
+            };
+            let Some(diff) = neg_sum.checked_sub(di) else {
+                ok = false;
+                break;
+            };
+            let Some(term_k) = l_int.checked_mul(diff) else {
+                ok = false;
+                break;
+            };
+            match k_dual.checked_add(term_k) {
+                Some(val) => k_dual = val,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if ok && any_nonzero {
+            let mut total = denom.checked_mul(obj_const).and_then(|v| v.checked_sub(k_dual));
+            if let Some(mut acc) = total {
+                for v in 0..vars {
+                    let Some(dc) = denom.checked_mul(obj_coeff[v]) else {
+                        total = None;
+                        break;
+                    };
+                    let Some(rc) = dc.checked_sub(a[v]) else {
+                        total = None;
+                        break;
+                    };
+                    let contrib = if is_fixed[v] {
+                        if fixed_val[v] { rc } else { 0 }
+                    } else {
+                        rc.min(0)
+                    };
+                    match acc.checked_add(contrib) {
+                        Some(next) => acc = next,
+                        None => {
+                            total = None;
+                            break;
+                        }
+                    }
+                }
+                if total.is_some() {
+                    return div_ceil_i128(acc, denom);
+                }
+            }
+        }
+
+        if denom == 1 {
+            break;
+        }
+        denom >>= 4;
+        if denom == 0 {
+            denom = 1;
+        }
+    }
+    None
+}
+
+/// Representación dispersa equilibrada de la relajación LP conjunta `A x >= B, 0 <= x <= 1`
+/// sobre las variables libres de nivel 0 (usada únicamente para hallar multiplicadores duales).
+struct DualLpData {
+    n_free: usize,
+    m: usize,
+    c: Vec<f64>,
+    rows: Vec<Vec<(usize, f64)>>,
+    rhs: Vec<f64>,
+    row_scales: Vec<f64>,
+}
+
+impl DualLpData {
+    fn build(
+        solver: &CpSolver,
+        orig_cids: &[usize],
+        obj_coeff: &[i128],
+        is_fixed: &[bool],
+        fixed_val: &[bool],
+    ) -> Option<Self> {
+        let vars = solver.vars;
+        let mut var_to_col = vec![usize::MAX; vars];
+        let mut c = Vec::new();
+        for v in 0..vars {
+            if !is_fixed[v] {
+                var_to_col[v] = c.len();
+                c.push(obj_coeff[v] as f64);
+            }
+        }
+        let n_free = c.len();
+        let m = orig_cids.len();
+        if n_free == 0 || m < 2 {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(m);
+        let mut rhs = Vec::with_capacity(m);
+        let mut row_scales = Vec::with_capacity(m);
+        for &cid in orig_cids {
+            let con = &solver.constraints[cid];
+            let mut b = con.degree as f64;
+            let mut entries: Vec<(usize, f64)> = Vec::with_capacity(con.terms.len());
+            let mut max_abs = 0.0_f64;
+            for &(w, lit) in &con.terms {
+                let wf = w as f64;
+                let v = (lit >> 1) as usize;
+                let pos = lit & 1 == 0;
+                if is_fixed[v] {
+                    if fixed_val[v] == pos {
+                        b -= wf;
+                    }
+                } else {
+                    let col = var_to_col[v];
+                    let a_val = if pos {
+                        wf
+                    } else {
+                        b -= wf;
+                        -wf
+                    };
+                    max_abs = max_abs.max(a_val.abs());
+                    entries.push((col, a_val));
+                }
+            }
+            let scale = if max_abs > 0.0 { max_abs } else { 1.0 };
+            for (_, val) in &mut entries {
+                *val /= scale;
+            }
+            rows.push(entries);
+            rhs.push(b / scale);
+            row_scales.push(scale);
+        }
+        Some(Self { n_free, m, c, rows, rhs, row_scales })
+    }
+}
+
+/// Simplex Dual acotado (`0 <= x_j <= 1`, `s_i >= 0`) para obtener multiplicadores duales
+/// óptimos o casi óptimos en instancias pequeñas/medianas (`m * (n + m) <= 350_000`).
+/// Siempre arranca dual-factible sin Fase 1 y mejora monótonamente la cota dual.
+fn solve_dual_simplex_multipliers(lp: &DualLpData, stop: Option<&AtomicBool>) -> Option<Vec<f64>> {
+    const MAX_TABLEAU_CELLS: usize = 350_000;
+    const MAX_PIVOTS: usize = 1500;
+    const MAX_FLOPS: usize = 30_000_000;
+    const VIOL_EPS: f64 = 1e-7;
+    const PIV_EPS: f64 = 1e-9;
+
+    let (n, m) = (lp.n_free, lp.m);
+    let cols = n + m;
+    if m == 0 || n == 0 || m.saturating_mul(cols) > MAX_TABLEAU_CELLS {
+        return None;
+    }
+
+    // Estado de cada variable `0..cols`: 0 = AtLower (0), 1 = AtUpper (1, solo j < n), 2 = Basic.
+    let mut state = vec![0u8; cols];
+    let mut rc = vec![0.0_f64; cols];
+    for j in 0..n {
+        rc[j] = lp.c[j];
+        if lp.c[j] < 0.0 {
+            state[j] = 1; // AtUpper: x_j = 1, rc[j] <= 0 (dual-factible).
+        }
+    }
+
+    // Tableau fila-mayor `T[r * cols + k]` para `s_i - sum_j A_{i,j} x_j = -B_i`.
+    let mut tab = vec![0.0_f64; m * cols];
+    let mut val = vec![0.0_f64; m];
+    let mut basis = vec![0usize; m];
+    for i in 0..m {
+        basis[i] = n + i;
+        state[n + i] = 2;
+        let row_off = i * cols;
+        tab[row_off + n + i] = 1.0;
+        let mut lhs = 0.0_f64;
+        for &(col, a_ij) in &lp.rows[i] {
+            tab[row_off + col] = -a_ij;
+            if state[col] == 1 {
+                lhs += a_ij;
+            }
+        }
+        val[i] = lhs - lp.rhs[i];
+    }
+
+    let mut flops: usize = 0;
+    let mut degen_streak: usize = 0;
+    let mut best_rc_slacks: Option<Vec<f64>> = None;
+
+    for pivot in 0..MAX_PIVOTS {
+        if (pivot & 15 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire))) || flops >= MAX_FLOPS {
+            break;
+        }
+        // Elegir fila básica con mayor violación de cota (o regla de Bland si hay degeneración).
+        let use_bland = degen_streak >= 40;
+        let mut leave_row: Option<usize> = None;
+        let mut leave_to_lower = true;
+        let mut best_viol = VIOL_EPS;
+        for r in 0..m {
+            let b = basis[r];
+            if val[r] < -VIOL_EPS {
+                let v = -val[r];
+                if use_bland {
+                    leave_row = Some(r);
+                    leave_to_lower = true;
+                    break;
+                }
+                if v > best_viol {
+                    best_viol = v;
+                    leave_row = Some(r);
+                    leave_to_lower = true;
+                }
+            } else if b < n && val[r] > 1.0 + VIOL_EPS {
+                let v = val[r] - 1.0;
+                if use_bland {
+                    leave_row = Some(r);
+                    leave_to_lower = false;
+                    break;
+                }
+                if v > best_viol {
+                    best_viol = v;
+                    leave_row = Some(r);
+                    leave_to_lower = false;
+                }
+            }
+        }
+        let Some(r) = leave_row else {
+            // Óptimo LP alcanzado.
+            break;
+        };
+
+        // Ratio test dual sobre variables no básicas.
+        let sign = if leave_to_lower { 1.0 } else { -1.0 };
+        let row_off = r * cols;
+        let mut enter_col: Option<usize> = None;
+        let mut best_ratio = f64::INFINITY;
+        let mut best_abs_a = 0.0_f64;
+        for k in 0..cols {
+            let st = state[k];
+            if st == 2 {
+                continue;
+            }
+            let a_eff = sign * tab[row_off + k];
+            let ratio = if st == 0 {
+                if a_eff >= -PIV_EPS {
+                    continue;
+                }
+                rc[k].max(0.0) / (-a_eff)
+            } else {
+                if a_eff <= PIV_EPS {
+                    continue;
+                }
+                (-rc[k]).max(0.0) / a_eff
+            };
+            let abs_a = a_eff.abs();
+            let tol = 1e-12 * (1.0 + best_ratio.min(1e12));
+            let better = if use_bland {
+                ratio + tol < best_ratio
+            } else {
+                ratio + tol < best_ratio || ((ratio - best_ratio).abs() <= tol && abs_a > best_abs_a)
+            };
+            if better {
+                best_ratio = ratio;
+                best_abs_a = abs_a;
+                enter_col = Some(k);
+            }
+        }
+        let Some(e) = enter_col else {
+            // Relajación LP infactible (dual no acotado): dejar que Planos de Corte refute.
+            break;
+        };
+
+        if best_ratio <= 1e-12 {
+            degen_streak += 1;
+        } else {
+            degen_streak = 0;
+        }
+
+        // Ejecutar pivote dual.
+        let piv = tab[row_off + e];
+        if !piv.is_finite() || piv.abs() < PIV_EPS {
+            break;
+        }
+        let inv_piv = 1.0 / piv;
+        for k in 0..cols {
+            tab[row_off + k] *= inv_piv;
+        }
+        tab[row_off + e] = 1.0;
+
+        let b = basis[r];
+        let new_b_bound = if leave_to_lower { 0.0 } else { 1.0 };
+        let old_e_bound = if state[e] == 1 { 1.0 } else { 0.0 };
+        let delta_b = new_b_bound - val[r];
+        let delta_e = -delta_b * inv_piv;
+        val[r] = old_e_bound + delta_e;
+
+        for i in 0..m {
+            if i == r {
+                continue;
+            }
+            let i_off = i * cols;
+            let factor = tab[i_off + e];
+            if factor.abs() <= 1e-15 {
+                tab[i_off + e] = 0.0;
+                continue;
+            }
+            val[i] -= factor * delta_e;
+            for k in 0..cols {
+                tab[i_off + k] -= factor * tab[row_off + k];
+            }
+            tab[i_off + e] = 0.0;
+        }
+        flops += m * cols;
+
+        let rc_e = rc[e];
+        if rc_e.abs() > 1e-15 {
+            for k in 0..cols {
+                rc[k] -= rc_e * tab[row_off + k];
+            }
+        }
+        rc[e] = 0.0;
+
+        state[b] = if leave_to_lower { 0 } else { 1 };
+        state[e] = 2;
+        basis[r] = e;
+
+        // Comprobar integridad numérica básica de los costes reducidos.
+        if !val[r].is_finite() || !rc[b].is_finite() {
+            break;
+        }
+        if pivot & 31 == 31 {
+            best_rc_slacks = Some(
+                (0..m)
+                    .map(|i| rc[n + i].max(0.0) / lp.row_scales[i])
+                    .collect(),
+            );
+        }
+    }
+
+    let final_lambdas: Vec<f64> = (0..m)
+        .map(|i| {
+            let v = rc[n + i];
+            if v.is_finite() && v > 0.0 {
+                v / lp.row_scales[i]
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    if final_lambdas.iter().any(|&v| v > 0.0) {
+        Some(final_lambdas)
+    } else {
+        best_rc_slacks
+    }
+}
+
+/// Ascenso subgradiente lagrangiano disperso (con paso Polyak) para instancias grandes o como
+/// complemento al Simplex Dual. Escala en `O(nnz)` por iteración y respeta `stop`.
+fn solve_lagrangian_subgradient(
+    lp: &DualLpData,
+    obj_const_fixed: f64,
+    upper_bound: Option<i128>,
+    stop: Option<&AtomicBool>,
+) -> Option<Vec<f64>> {
+    const MAX_ITERS: usize = 300;
+    const MAX_WORK: usize = 15_000_000;
+
+    let (n, m) = (lp.n_free, lp.m);
+    let nnz: usize = lp.rows.iter().map(Vec::len).sum();
+    if nnz == 0 || m < 2 {
+        return None;
+    }
+
+    let mut lam = vec![0.0_f64; m];
+    let mut rc = vec![0.0_f64; n];
+    let mut grad = vec![0.0_f64; m];
+    let mut x = vec![0.0_f64; n];
+
+    // Arranque voraz por coordenadas para restricciones de cobertura (A >= 0, b > 0, c >= 0).
+    let mut greedy_rc = lp.c.clone();
+    for i in 0..m {
+        if lp.rhs[i] > 0.0 && lp.rows[i].iter().all(|&(_, a)| a > 0.0) {
+            let mut min_ratio = f64::INFINITY;
+            for &(col, a) in &lp.rows[i] {
+                if greedy_rc[col] <= 0.0 {
+                    min_ratio = 0.0;
+                    break;
+                }
+                min_ratio = min_ratio.min(greedy_rc[col] / a);
+            }
+            if min_ratio.is_finite() && min_ratio > 0.0 {
+                lam[i] = min_ratio;
+                for &(col, a) in &lp.rows[i] {
+                    greedy_rc[col] -= min_ratio * a;
+                }
+            }
+        }
+    }
+
+    let mut best_val = f64::NEG_INFINITY;
+    let mut best_lam = lam.clone();
+    let mut theta = 1.5_f64;
+    let mut no_improve = 0usize;
+    let mut work = 0usize;
+    let ub_f = upper_bound.map(|u| u as f64);
+
+    for iter in 0..MAX_ITERS {
+        if (iter & 15 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire))) || work >= MAX_WORK {
+            break;
+        }
+        rc.copy_from_slice(&lp.c);
+        let mut dual_val = obj_const_fixed;
+        for i in 0..m {
+            let li = lam[i];
+            if li > 0.0 {
+                dual_val += li * lp.rhs[i];
+                for &(col, a) in &lp.rows[i] {
+                    rc[col] -= li * a;
+                }
+            }
+        }
+        for j in 0..n {
+            if rc[j] < 0.0 {
+                x[j] = 1.0;
+                dual_val += rc[j];
+            } else {
+                x[j] = 0.0;
+            }
+        }
+        if dual_val.is_finite() && dual_val > best_val + 1e-9 {
+            best_val = dual_val;
+            best_lam.copy_from_slice(&lam);
+            no_improve = 0;
+        } else {
+            no_improve += 1;
+            if no_improve >= 15 {
+                theta *= 0.5;
+                no_improve = 0;
+                if theta < 1e-4 {
+                    break;
+                }
+            }
+        }
+
+        let mut norm2 = 0.0_f64;
+        for i in 0..m {
+            let mut lhs = 0.0_f64;
+            for &(col, a) in &lp.rows[i] {
+                lhs += a * x[col];
+            }
+            let g = lp.rhs[i] - lhs;
+            grad[i] = g;
+            // Solo cuentan los componentes que moverán `lam[i]` (proyección a `lam >= 0`).
+            if g > 0.0 || lam[i] > 0.0 {
+                norm2 += g * g;
+            }
+        }
+        work += 2 * nnz + n + m;
+        if norm2 <= 1e-12 {
+            break;
+        }
+
+        let target = match ub_f {
+            Some(ub) if ub > dual_val => ub,
+            _ => best_val.max(dual_val) + (best_val.abs().max(dual_val.abs()) * 0.08).max(1.0),
+        };
+        let step = theta * (target - dual_val).max(1e-6) / norm2;
+        if !step.is_finite() || step <= 0.0 {
+            break;
+        }
+        for i in 0..m {
+            let next = lam[i] + step * grad[i];
+            lam[i] = if next.is_finite() && next > 0.0 { next } else { 0.0 };
+        }
+    }
+
+    let unscaled: Vec<f64> = best_lam
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| if v.is_finite() && v > 0.0 { v / lp.row_scales[i] } else { 0.0 })
+        .collect();
+    unscaled.iter().any(|&v| v > 0.0).then_some(unscaled)
+}
+
 /// Calcula una cota inferior dual matemáticamente válida para `min: obj_terms` sobre las
 /// restricciones originales cargadas en `solver` (antes de añadir cortes de objetivo) y
 /// respetando las asignaciones forzadas en nivel 0.
@@ -1649,9 +2237,16 @@ fn mul_div_ceil_sound(g: u128, r: u128, w: u128) -> Option<u128> {
 /// 1. Cota de caja con variables fijadas en nivel 0 (`base_lb`).
 /// 2. Relajación LP fraccional exacta de Dantzig (en aritmética entera `u128`/`i128` con redondeo
 ///    hacia arriba por integralidad del objetivo) sobre cada restricción original saturada.
+/// 3. Relajación LP conjunta sobre todas las restricciones originales (Simplex Dual acotado y/o
+///    ascenso subgradiente lagrangiano) certificada exactamente en aritmética entera `i128`.
 ///
 /// Garantía: para cualquier asignación binaria factible `x`, `lower_bound <= obj(x)`.
-fn compute_root_lower_bound(solver: &CpSolver, obj_terms: &[(i64, i32)]) -> Option<i128> {
+fn compute_root_lower_bound(
+    solver: &CpSolver,
+    obj_terms: &[(i64, i32)],
+    upper_bound: Option<i128>,
+    stop: Option<&AtomicBool>,
+) -> Option<i128> {
     let vars = solver.vars;
     let mut obj_coeff = vec![0i128; vars];
     let mut obj_const: i128 = 0;
@@ -1675,16 +2270,21 @@ fn compute_root_lower_bound(solver: &CpSolver, obj_terms: &[(i64, i32)]) -> Opti
     // Asignación más favorable respetando asignaciones forzadas en nivel 0.
     let mut fav = vec![false; vars];
     let mut is_fixed = vec![false; vars];
+    let mut fixed_val = vec![false; vars];
     let mut base_lb = obj_const;
+    let mut fixed_obj_const = obj_const;
     for v in 0..vars {
         let val = solver.vals[v << 1];
         if val == 1 {
             fav[v] = true;
             is_fixed[v] = true;
+            fixed_val[v] = true;
             base_lb = base_lb.checked_add(obj_coeff[v])?;
+            fixed_obj_const = fixed_obj_const.checked_add(obj_coeff[v])?;
         } else if val == -1 {
             fav[v] = false;
             is_fixed[v] = true;
+            fixed_val[v] = false;
         } else if obj_coeff[v] < 0 {
             fav[v] = true;
             base_lb = base_lb.checked_add(obj_coeff[v])?;
@@ -1692,11 +2292,13 @@ fn compute_root_lower_bound(solver: &CpSolver, obj_terms: &[(i64, i32)]) -> Opti
     }
 
     let mut best_lb = base_lb;
+    let mut orig_cids: Vec<usize> = Vec::new();
     let mut cover: Vec<(u128, u128)> = Vec::new();
-    for c in &solver.constraints {
+    for (cid, c) in solver.constraints.iter().enumerate() {
         if c.learned || c.deleted || c.degree == 0 {
             continue;
         }
+        orig_cids.push(cid);
         let mut lhs_fav: u128 = 0;
         cover.clear();
         let mut overflowed = false;
@@ -1763,6 +2365,41 @@ fn compute_root_lower_bound(solver: &CpSolver, obj_terms: &[(i64, i32)]) -> Opti
             }
         }
     }
+
+    // Relajación dual conjunta cuando hay múltiples restricciones acopladas.
+    if orig_cids.len() >= 2 && !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        if let Some(lp) = DualLpData::build(solver, &orig_cids, &obj_coeff, &is_fixed, &fixed_val) {
+            let mut simplex_tried = false;
+            if let Some(lambdas) = solve_dual_simplex_multipliers(&lp, stop) {
+                simplex_tried = true;
+                if let Some(lb) = certify_dual_multipliers(
+                    solver, &orig_cids, &obj_coeff, obj_const, &is_fixed, &fixed_val, &lambdas,
+                ) {
+                    if lb > best_lb {
+                        best_lb = lb;
+                    }
+                }
+            }
+            // Si el problema excedió el tamaño de tableau o el simplex no mejoró el tope,
+            // ejecutar también ascenso subgradiente lagrangiano (disperso y acotado).
+            if (!simplex_tried || upper_bound.is_none_or(|ub| best_lb < ub))
+                && !stop.is_some_and(|s| s.load(Ordering::Acquire))
+            {
+                if let Some(lambdas) =
+                    solve_lagrangian_subgradient(&lp, fixed_obj_const as f64, upper_bound, stop)
+                {
+                    if let Some(lb) = certify_dual_multipliers(
+                        solver, &orig_cids, &obj_coeff, obj_const, &is_fixed, &fixed_val, &lambdas,
+                    ) {
+                        if lb > best_lb {
+                            best_lb = lb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Some(best_lb)
 }
 
@@ -1783,7 +2420,7 @@ pub fn objective_lower_bound(problem: &Problem) -> Option<i128> {
     if solver.propagate().is_some() {
         return None;
     }
-    compute_root_lower_bound(&solver, obj_terms)
+    compute_root_lower_bound(&solver, obj_terms, None, None)
 }
 
 /// Resuelve un problema OPB directamente mediante Planos de Corte (sin bit-blasting a CNF),
@@ -1867,12 +2504,15 @@ pub fn solve_opb<W: Write>(
         return (CpOutcome::Unsat, solver.stats);
     }
 
+    // Heurística inicial (voraz + búsqueda local acotada) antes de añadir cortes de objetivo.
+    let initial_incumbent = find_initial_incumbent(problem, &solver, obj_terms, stop);
+    let incumbent_ub = initial_incumbent.as_ref().map(|&(_, c)| c);
+
     // Cota inferior dual válida sobre restricciones originales + asignaciones de nivel 0.
-    let root_lb = compute_root_lower_bound(&solver, obj_terms);
+    let root_lb = compute_root_lower_bound(&solver, obj_terms, incumbent_ub, stop);
     solver.stats.lower_bound = root_lb;
 
-    // Heurística inicial (voraz + búsqueda local acotada) antes de entrar a Planos de Corte.
-    if let Some((model, cost)) = find_initial_incumbent(problem, &solver, obj_terms, stop) {
+    if let Some((model, cost)) = initial_incumbent {
         if let Some(target_deg) = cost.checked_sub(1).and_then(i128::checked_neg) {
             if let Some(cb) = on_improved.as_deref_mut() {
                 cb(cost);
