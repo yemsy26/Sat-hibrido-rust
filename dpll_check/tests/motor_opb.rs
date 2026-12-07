@@ -700,3 +700,31 @@ fn dual_cut_optimality_proofs_are_certified_by_veripb() {
     let mkp_last = mkp_stdout.lines().last().unwrap();
     assert!(mkp_last.contains("\"proof_checked\":true"), "{mkp_last}");
 }
+
+#[test]
+fn large_unsat_opb_with_core_respects_short_timeout_and_returns_rc20() {
+    let scratch = Scratch::new("opb_core_large");
+    let mut next = generator(0xabcd_ef01_2345_6789);
+    let mut constraints: Vec<String> = Vec::with_capacity(300);
+    for _ in 0..298 {
+        let v1 = 10 + next(180);
+        let v2 = 10 + next(180);
+        let v3 = 10 + next(180);
+        constraints.push(format!("+1 x{v1} +1 x{v2} +1 x{v3} >= 1 ;"));
+    }
+    constraints.insert(80, "+1 x1 +1 x2 +1 x3 >= 3 ;".to_string());
+    constraints.insert(220, "+1 x1 +1 x2 <= 1 ;".to_string());
+    let text = constraints.join("\n") + "\n";
+    let input = scratch.file("unsat300.opb", &text);
+
+    let out = motor(&["solve", &input, "--no-verify", "--json", "--core", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(20), "esperado rc=20 (UNSAT), no 124:\n{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.trim();
+    assert!(line.contains("\"status\":\"UNSAT\""), "{line}");
+    let core = parse_json_core(line).expect("esperado core reducido en OPB de 300 restricciones");
+    assert_eq!(core.len(), 2, "esperado nucleo minimo de 2 restricciones, obtenido {core:?}");
+    let sub_text: String = core.iter().map(|&idx| format!("{}\n", constraints[idx - 1])).collect();
+    let sub_in = scratch.file("sub300.opb", &sub_text);
+    assert_eq!(motor(&["solve", &sub_in, "--no-verify"]).status.code(), Some(20));
+}

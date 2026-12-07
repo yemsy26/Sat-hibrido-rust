@@ -227,6 +227,80 @@ fn cnf_unsat_core_extracts_reduced_unsat_subset_when_requested() {
 }
 
 #[test]
+fn unsat_with_core_never_becomes_timeout_and_respects_budget_on_large_cnf() {
+    // 1. Formula grande de 3000 clausulas con un nucleo disperso de 8 clausulas sobre x1..x3.
+    let core_seed: Vec<Vec<i32>> = vec![
+        vec![1, 2, 3], vec![-1, 2, 3], vec![1, -2, 3], vec![-1, -2, 3],
+        vec![1, 2, -3], vec![-1, 2, -3], vec![1, -2, -3], vec![-1, -2, -3],
+    ];
+    let mut state = 0x1234_5678_9abc_def1u64;
+    let mut next = |bound: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 17) % bound
+    };
+    let mut clauses: Vec<Vec<i32>> = Vec::with_capacity(3000);
+    for _ in 0..(3000 - core_seed.len()) {
+        let a = 10 + next(400) as i32;
+        let b = 10 + next(400) as i32;
+        let c = 10 + next(400) as i32;
+        clauses.push(vec![a, b, c]);
+    }
+    let step = clauses.len() / core_seed.len();
+    for (i, cl) in core_seed.into_iter().enumerate() {
+        clauses.insert(i * step + i, cl);
+    }
+    let problem = Problem::cnf(clauses.clone()).unwrap();
+
+    // Con core_timeout = 0: jamas se convierte en Timeout (124); devuelve UNSAT (20) con core = None.
+    let zero_opts = Options {
+        core: true,
+        core_timeout: Some(Duration::ZERO),
+        ..unchecked()
+    };
+    let zero_sol = solve(&problem, &zero_opts).unwrap();
+    assert_eq!(zero_sol.status, Status::Unsat);
+    assert_eq!(zero_sol.halt, None);
+    assert_eq!(zero_sol.exit_code(), 20);
+    assert_eq!(zero_sol.unsat_core, None);
+
+    // Con timeout = 1s: respeta el limite, devuelve UNSAT (20) y reduce las 3000 clausulas a 8.
+    let fast_opts = Options {
+        core: true,
+        timeout: Some(Duration::from_secs(1)),
+        ..unchecked()
+    };
+    let sol = solve(&problem, &fast_opts).unwrap();
+    assert_eq!(sol.status, Status::Unsat);
+    assert_eq!(sol.halt, None);
+    assert_eq!(sol.exit_code(), 20);
+    assert!(sol.elapsed < Duration::from_secs(1), "excedio timeout: {:?}", sol.elapsed);
+    let core = sol.unsat_core.expect("esperado core reducido");
+    assert_eq!(core.len(), 8, "esperado nucleo exacto de 8 clausulas, obtenido {}", core.len());
+    let sub: Vec<Vec<i32>> = core.iter().map(|&idx| clauses[idx - 1].clone()).collect();
+    let check = solve(&Problem::cnf(sub).unwrap(), &unchecked()).unwrap();
+    assert_eq!(check.status, Status::Unsat);
+
+    // 2. Instancia UNSAT densa (~3000 clausulas) con presupuesto de core muy ajustado (150ms):
+    // debe terminar cerca del limite sin bloquearse y devolviendo siempre rc=20 (UNSAT).
+    let tight_opts = Options {
+        core: true,
+        timeout: Some(Duration::from_secs(2)),
+        core_timeout: Some(Duration::from_millis(150)),
+        ..unchecked()
+    };
+    let tight_sol = solve(&problem, &tight_opts).unwrap();
+    assert_eq!(tight_sol.status, Status::Unsat);
+    assert_eq!(tight_sol.halt, None);
+    assert_eq!(tight_sol.exit_code(), 20);
+    assert!(tight_sol.elapsed < Duration::from_millis(1000), "core excedio presupuesto: {:?}", tight_sol.elapsed);
+    if let Some(c) = tight_sol.unsat_core {
+        assert!(!c.is_empty() && c.len() <= clauses.len());
+        let sub: Vec<Vec<i32>> = c.iter().map(|&idx| clauses[idx - 1].clone()).collect();
+        assert_eq!(solve(&Problem::cnf(sub).unwrap(), &unchecked()).unwrap().status, Status::Unsat);
+    }
+}
+
+#[test]
 #[ignore = "requiere veripb"]
 fn a_formula_in_memory_comes_out_certified() {
     let problem = Problem::dimacs("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n").unwrap();

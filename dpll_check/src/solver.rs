@@ -41,6 +41,13 @@ use std::time::{Duration, Instant};
 const DEFAULT_PROOF_CAP: u64 = 64 << 30;
 const TRACE_RING_BYTES: usize = 64 << 20;
 const WATCH_POLL: Duration = Duration::from_millis(20);
+// Presupuesto dedicado para `--core`: nunca excede este tope ni invade el margen de seguridad del timeout.
+const CORE_DEFAULT_CAP: Duration = Duration::from_secs(5);
+const CORE_SAFETY_MARGIN: Duration = Duration::from_millis(250);
+const CORE_MIN_BUDGET: Duration = Duration::from_millis(25);
+const CORE_PROBE_CAP: Duration = Duration::from_millis(500);
+const CORE_WATCH_POLL: Duration = Duration::from_millis(10);
+const MAX_CORE_PROBES: usize = 256;
 
 /// Por que no se pudo ni intentar: el resultado de un intento fallido es una [`Solution`].
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +244,9 @@ pub struct Options {
     /// Si es `true` y el problema resulta `Unsat`, extrae un subconjunto reducido de clausulas o
     /// restricciones (indices 1-based) que sigue siendo insatisfacible (`Solution::unsat_core`).
     pub core: bool,
+    /// Presupuesto maximo opcional para la fase `--core` (si `None`, usa el tope por defecto
+    /// acotado al tiempo restante menos un margen de seguridad).
+    pub core_timeout: Option<Duration>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -245,7 +255,7 @@ impl Default for Options {
             workers: None, cubes: SwarmConfig::default().cubes_per_worker, share: true, symmetry: hybrid.symmetry,
             parity: hybrid.parity, congruence: hybrid.congruence, flips: hybrid.oracle.flips_per_variable, interval: hybrid.reignition_interval,
             seed: None, certify: true, proof: None, cnf: None, proof_cap: None, timeout: None, stop: None,
-            on_event: None, progress_interval: None, preprocess_only: false, core: false,
+            on_event: None, progress_interval: None, preprocess_only: false, core: false, core_timeout: None,
         }
     }
 }
@@ -771,7 +781,9 @@ fn run_cnf(
         let mut solution = context.finish(stats, Status::Unsat, None);
         solution.proof = options.proof.clone();
         if options.core {
-            solution.unsat_core = Some(extract_cnf_core(formula, context));
+            let has_parity = solution.stats.parity.equations > 0;
+            solution.unsat_core = extract_cnf_core(formula, has_parity, context);
+            solution.elapsed = context.started.elapsed();
         }
         return Ok(solution);
     };
@@ -793,82 +805,194 @@ fn run_cnf(
         solution.proof = options.proof.clone();
     }
     if solution.status == Status::Unsat && options.core {
-        solution.unsat_core = Some(extract_cnf_core(formula, context));
+        let has_parity = solution.stats.parity.equations > 0;
+        solution.unsat_core = extract_cnf_core(formula, has_parity, context);
+        solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
 }
 
-/// Minimización acotada (estilo ddmin / eliminación por bloques binarios) de un conjunto
-/// insatisfacible de índices 1-based. Invariante: el vector devuelto es siempre UNSAT, incluso
-/// si se agota el tiempo o el presupuesto de sondas (`MAX_CORE_PROBES`).
-fn minimize_unsat_core<F>(count: usize, context: &Context<'_>, mut is_unsat: F) -> Vec<usize>
-where
-    F: FnMut(&[usize]) -> bool,
-{
-    const MAX_CORE_PROBES: usize = 256;
-    if count <= 1 {
-        return (1..=count).collect();
+/// Calcula el presupuesto dedicado a la fase `--core` respetando el margen de seguridad respecto
+/// al `timeout` global para que un `UNSAT` ya demostrado jamás expire ni quede colgado.
+fn compute_core_budget(context: &Context<'_>) -> Duration {
+    if context.options.stop.as_ref().is_some_and(StopToken::is_stopped) || context.stopping() {
+        return Duration::ZERO;
     }
-    let mut core: Vec<usize> = (1..=count).collect();
-    let mut chunks: usize = 2;
-    let mut probes: usize = 0;
-    while core.len() > 1 && chunks <= core.len() && probes < MAX_CORE_PROBES && !context.stopping() {
-        let mut reduced = false;
-        let len = core.len();
-        for b in 0..chunks {
-            if probes >= MAX_CORE_PROBES || context.stopping() {
-                break;
-            }
-            let start = b * len / chunks;
-            let end = (b + 1) * len / chunks;
-            if start >= end {
-                continue;
-            }
-            let mut candidate = Vec::with_capacity(len - (end - start));
-            candidate.extend_from_slice(&core[..start]);
-            candidate.extend_from_slice(&core[end..]);
-            probes += 1;
-            if is_unsat(&candidate) {
-                core = candidate;
-                chunks = (chunks - 1).max(2).min(core.len());
-                reduced = true;
-                break;
-            }
-        }
-        if !reduced {
-            if chunks >= core.len() {
-                break;
-            }
-            chunks = (chunks * 2).min(core.len());
-        }
+    let mut budget = context.options.core_timeout.unwrap_or(CORE_DEFAULT_CAP);
+    if let Some(limit) = context.options.timeout {
+        let remaining = limit.saturating_sub(context.started.elapsed());
+        let safe = remaining.saturating_sub(CORE_SAFETY_MARGIN);
+        budget = budget.min(safe);
     }
-    core
+    budget
 }
 
-fn extract_cnf_core(formula: &Formula, context: &Context<'_>) -> Vec<usize> {
+/// Minimización acotada con presupuesto propio estricto (estilo `ddmin` con barrido por bloques).
+///
+/// - Usa un vigilante local independiente (`probe_progress.stop`) con tope total (`budget`) y tope
+///   por sonda (`CORE_PROBE_CAP`), sin tocar `context.progress.stop` ni alterar `Status::Unsat`.
+/// - Invariante: cualquier `Some(core)` devuelto está demostrado `UNSAT`. Si el presupuesto se agota
+///   antes de lograr ninguna reducción (`aborted && core.len() == count`), devuelve `None`.
+fn minimize_unsat_core<F>(count: usize, context: &Context<'_>, mut is_unsat: F) -> Option<Vec<usize>>
+where
+    F: FnMut(&[usize], &SwarmProgress) -> bool,
+{
+    if count == 0 {
+        return None;
+    }
+    if count == 1 {
+        return Some(vec![1]);
+    }
+    let budget = compute_core_budget(context);
+    if budget < CORE_MIN_BUDGET {
+        return None;
+    }
+
+    let core_start = Instant::now();
+    let budget_ns = budget.as_nanos().min(u64::MAX as u128) as u64;
+    let probe_progress = SwarmProgress::default();
+    let probe_deadline_ns = AtomicU64::new(u64::MAX);
+
+    let (core, aborted) = std::thread::scope(|scope| {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let progress_ref = &probe_progress;
+        let deadline_ref = &probe_deadline_ns;
+        scope.spawn(move || loop {
+            let now_ns = core_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            let core_expired = now_ns >= budget_ns;
+            let probe_expired = now_ns >= deadline_ref.load(Ordering::Acquire);
+            let cancelled = context.options.stop.as_ref().is_some_and(StopToken::is_stopped);
+            if core_expired || probe_expired || cancelled || context.stopping() {
+                progress_ref.stop.store(true, Ordering::Release);
+            }
+            if !matches!(done_rx.recv_timeout(CORE_WATCH_POLL), Err(mpsc::RecvTimeoutError::Timeout)) {
+                return;
+            }
+        });
+
+        let mut core: Vec<usize> = (1..=count).collect();
+        let mut chunks: usize = 2;
+        let mut probes: usize = 0;
+        let mut aborted = false;
+
+        let budget_exhausted = || {
+            core_start.elapsed() >= budget
+                || context.stopping()
+                || context.options.stop.as_ref().is_some_and(StopToken::is_stopped)
+        };
+
+        while core.len() > 1 && chunks <= core.len() {
+            if probes >= MAX_CORE_PROBES || budget_exhausted() {
+                aborted = true;
+                break;
+            }
+            let len = core.len();
+            let mut keep = vec![true; len];
+            let mut kept_count = len;
+            let mut reduced = false;
+            let mut candidate = Vec::with_capacity(len);
+
+            for b in 0..chunks {
+                if probes >= MAX_CORE_PROBES || budget_exhausted() {
+                    aborted = true;
+                    break;
+                }
+                let start = b * len / chunks;
+                let end = (b + 1) * len / chunks;
+                if start >= end {
+                    continue;
+                }
+                let block_alive = keep[start..end].iter().filter(|&&k| k).count();
+                if block_alive == 0 || block_alive >= kept_count {
+                    continue;
+                }
+                candidate.clear();
+                for (i, &id) in core.iter().enumerate() {
+                    if keep[i] && !(start..end).contains(&i) {
+                        candidate.push(id);
+                    }
+                }
+                let elapsed = core_start.elapsed();
+                let remaining = budget.saturating_sub(elapsed);
+                if remaining < Duration::from_millis(5) {
+                    aborted = true;
+                    break;
+                }
+                let per_probe = CORE_PROBE_CAP.min(remaining);
+                probe_progress.stop.store(false, Ordering::Release);
+                let p_deadline = (elapsed + per_probe).as_nanos().min(u64::MAX as u128) as u64;
+                probe_deadline_ns.store(p_deadline, Ordering::Release);
+                probes += 1;
+                let unsat = is_unsat(&candidate, &probe_progress);
+                probe_deadline_ns.store(u64::MAX, Ordering::Release);
+                let timed_out_probe = probe_progress.stop.load(Ordering::Acquire);
+                if unsat && !timed_out_probe {
+                    for slot in &mut keep[start..end] {
+                        *slot = false;
+                    }
+                    kept_count -= block_alive;
+                    reduced = true;
+                    if kept_count <= 1 {
+                        break;
+                    }
+                }
+            }
+
+            if reduced {
+                let mut next_core = Vec::with_capacity(kept_count);
+                for (i, &id) in core.iter().enumerate() {
+                    if keep[i] {
+                        next_core.push(id);
+                    }
+                }
+                core = next_core;
+                if aborted {
+                    break;
+                }
+                chunks = chunks.min(core.len()).max(2);
+            } else {
+                if aborted || chunks >= core.len() {
+                    break;
+                }
+                chunks = (chunks * 2).min(core.len());
+            }
+        }
+
+        drop(done_tx);
+        (core, aborted)
+    });
+
+    if aborted && core.len() == count {
+        None
+    } else {
+        Some(core)
+    }
+}
+
+fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) -> Option<Vec<usize>> {
     if let Some(pos) = formula.iter().position(Vec::is_empty) {
-        return vec![pos + 1];
+        return Some(vec![pos + 1]);
     }
     let cfg = HybridConfig {
         symmetry: false,
-        parity: context.options.parity,
+        parity: has_parity && context.options.parity,
         congruence: false,
         reignition_interval: 0,
         ..context.config()
     };
-    minimize_unsat_core(formula.len(), context, |subset| {
-        if context.stopping() {
+    minimize_unsat_core(formula.len(), context, |subset, probe_progress| {
+        if probe_progress.stop.load(Ordering::Acquire) {
             return false;
         }
         let sub: Formula = subset.iter().map(|&idx| formula[idx - 1].clone()).collect();
-        let report = hybrid::solve_hybrid_observed(&sub, cfg, None, Some(context.progress));
+        let report = hybrid::solve_hybrid_observed(&sub, cfg, None, Some(probe_progress));
         !report.stopped && report.model.is_none()
     })
 }
 
-fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> Vec<usize> {
-    minimize_unsat_core(problem.constraints.len(), context, |subset| {
-        if context.stopping() {
+fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> Option<Vec<usize>> {
+    minimize_unsat_core(problem.constraints.len(), context, |subset, probe_progress| {
+        if probe_progress.stop.load(Ordering::Acquire) {
             return false;
         }
         let sub = opb::Problem {
@@ -879,7 +1003,7 @@ fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> Vec<usize>
         let (outcome, _) = cutting_planes::solve_opb::<Vec<u8>>(
             &sub,
             None,
-            Some(&context.progress.stop),
+            Some(&probe_progress.stop),
             None,
         );
         matches!(outcome, CpOutcome::Unsat)
@@ -1063,7 +1187,8 @@ fn run_pb_cutting_planes(
         solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
-        solution.unsat_core = Some(extract_opb_core(problem, context));
+        solution.unsat_core = extract_opb_core(problem, context);
+        solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
 }
@@ -1171,7 +1296,8 @@ fn run_pb(problem: &opb::Problem, file: Option<&Path>, context: &Context<'_>) ->
         solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
-        solution.unsat_core = Some(extract_opb_core(problem, context));
+        solution.unsat_core = extract_opb_core(problem, context);
+        solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
 }

@@ -501,7 +501,7 @@ fn run(options: Options) -> Result<i32, String> {
         timeout: options.timeout.map(|limit| Duration::from_secs(limit).saturating_sub(started.elapsed())),
         stop: None, on_event: Some(progress_printer(&options, Arc::clone(&progress))),
         progress_interval: options.heartbeat.map(Duration::from_secs), preprocess_only: options.preprocess_only,
-        core: options.core,
+        core: options.core, core_timeout: None,
     };
     let solution = {
         let mut filter = match (conqueror.as_mut(), formula) {
