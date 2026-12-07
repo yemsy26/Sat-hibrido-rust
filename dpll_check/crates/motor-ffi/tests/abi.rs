@@ -49,11 +49,14 @@ fn an_objective_gives_the_optimum_and_its_cost() {
     let solver = unchecked();
     let source = CString::new("min: +3 x1 +2 x2 +4 x3 ;\n+1 x1 +1 x2 +1 x3 >= 2 ;\n").unwrap();
     let mut cost = 0_i64;
+    let mut lb = 0_i64;
     unsafe {
         assert_eq!(motor_load_opb(solver, source.as_ptr()), 0);
         assert_eq!(motor_solve(solver), OPTIMUM);
         assert_eq!(motor_cost(solver, &mut cost), 1);
+        assert_eq!(motor_lower_bound(solver, &mut lb), 1);
         assert_eq!(cost, 5);
+        assert_eq!(lb, 5);
         motor_free(solver);
     }
 }

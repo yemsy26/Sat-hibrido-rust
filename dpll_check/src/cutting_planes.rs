@@ -48,6 +48,8 @@ pub struct CpStats {
     pub learned: u64,
     pub deleted: u64,
     pub proof_lines: u64,
+    /// Cota inferior dual válida calculada sobre las restricciones originales (en nivel 0).
+    pub lower_bound: Option<i128>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,7 +57,7 @@ pub enum CpOutcome {
     Sat(Vec<bool>),
     Unsat,
     Optimum { model: Vec<bool>, cost: i128 },
-    Stopped { best: Option<(Vec<bool>, i128)> },
+    Stopped { best: Option<(Vec<bool>, i128)>, lower_bound: Option<i128> },
 }
 
 /// Escritor de trazas VeriPB 3.0.2 nativas para OPB (`pol`, `soli`, `del id`, `conclusion`).
@@ -1593,6 +1595,197 @@ fn find_initial_incumbent(
     best
 }
 
+/// Multiplicación exacta 128x128 -> (hi, lo) para comparar ratios `ga/wa` vs `gb/wb` sin overflow ni flotantes.
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+    let a_hi = a >> 64;
+    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+    let b_hi = b >> 64;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 64) + (p1 & 0xFFFF_FFFF_FFFF_FFFF) + (p2 & 0xFFFF_FFFF_FFFF_FFFF);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+    let lo = (mid << 64) | (p0 & 0xFFFF_FFFF_FFFF_FFFF);
+    (hi, lo)
+}
+
+/// Compara exactamente `ga / wa` frente a `gb / wb` (con `wa > 0`, `wb > 0`).
+#[inline]
+fn cmp_ratio(ga: u128, wa: u128, gb: u128, wb: u128) -> std::cmp::Ordering {
+    match (ga.checked_mul(wb), gb.checked_mul(wa)) {
+        (Some(l), Some(r)) => l.cmp(&r),
+        _ => mul_u128_wide(ga, wb).cmp(&mul_u128_wide(gb, wa)),
+    }
+}
+
+/// Calcula `ceil(g * r / w)` de forma exacta (o una cota inferior válida si hay overflow extremo).
+/// Garantía: nunca devuelve un valor mayor que `ceil(g * r / w)`.
+#[inline]
+fn mul_div_ceil_sound(g: u128, r: u128, w: u128) -> Option<u128> {
+    if g == 0 || r == 0 {
+        return Some(0);
+    }
+    if let Some(prod) = g.checked_mul(r) {
+        return Some(ceil_div(prod, w));
+    }
+    let q = g / w;
+    let rem = g % w;
+    let base = q.checked_mul(r)?;
+    if let Some(prod_rem) = rem.checked_mul(r) {
+        return base.checked_add(ceil_div(prod_rem, w));
+    }
+    // Respaldo conservador: `floor(g / w) * r <= ceil(g * r / w)` (nunca sobreestima).
+    Some(base)
+}
+
+/// Calcula una cota inferior dual matemáticamente válida para `min: obj_terms` sobre las
+/// restricciones originales cargadas en `solver` (antes de añadir cortes de objetivo) y
+/// respetando las asignaciones forzadas en nivel 0.
+///
+/// Combina:
+/// 1. Cota de caja con variables fijadas en nivel 0 (`base_lb`).
+/// 2. Relajación LP fraccional exacta de Dantzig (en aritmética entera `u128`/`i128` con redondeo
+///    hacia arriba por integralidad del objetivo) sobre cada restricción original saturada.
+///
+/// Garantía: para cualquier asignación binaria factible `x`, `lower_bound <= obj(x)`.
+fn compute_root_lower_bound(solver: &CpSolver, obj_terms: &[(i64, i32)]) -> Option<i128> {
+    let vars = solver.vars;
+    let mut obj_coeff = vec![0i128; vars];
+    let mut obj_const: i128 = 0;
+    for &(c, lit) in obj_terms {
+        if c == 0 {
+            continue;
+        }
+        let v = lit.unsigned_abs() as usize - 1;
+        if v >= vars {
+            return None;
+        }
+        let ci = i128::from(c);
+        if lit > 0 {
+            obj_coeff[v] = obj_coeff[v].checked_add(ci)?;
+        } else {
+            obj_coeff[v] = obj_coeff[v].checked_sub(ci)?;
+            obj_const = obj_const.checked_add(ci)?;
+        }
+    }
+
+    // Asignación más favorable respetando asignaciones forzadas en nivel 0.
+    let mut fav = vec![false; vars];
+    let mut is_fixed = vec![false; vars];
+    let mut base_lb = obj_const;
+    for v in 0..vars {
+        let val = solver.vals[v << 1];
+        if val == 1 {
+            fav[v] = true;
+            is_fixed[v] = true;
+            base_lb = base_lb.checked_add(obj_coeff[v])?;
+        } else if val == -1 {
+            fav[v] = false;
+            is_fixed[v] = true;
+        } else if obj_coeff[v] < 0 {
+            fav[v] = true;
+            base_lb = base_lb.checked_add(obj_coeff[v])?;
+        }
+    }
+
+    let mut best_lb = base_lb;
+    let mut cover: Vec<(u128, u128)> = Vec::new();
+    for c in &solver.constraints {
+        if c.learned || c.deleted || c.degree == 0 {
+            continue;
+        }
+        let mut lhs_fav: u128 = 0;
+        cover.clear();
+        let mut overflowed = false;
+        for &(w, lit) in &c.terms {
+            let v = (lit >> 1) as usize;
+            let lit_sat = fav[v] == (lit & 1 == 0);
+            if lit_sat {
+                match lhs_fav.checked_add(w) {
+                    Some(sum) => lhs_fav = sum,
+                    None => {
+                        overflowed = true;
+                        break;
+                    }
+                }
+            } else if !is_fixed[v] {
+                // Voltear `v` desde `fav[v]` cubre `w` de déficit a costa de `|obj_coeff[v]| >= 0`.
+                cover.push((obj_coeff[v].unsigned_abs(), w));
+            }
+        }
+        if overflowed || lhs_fav >= c.degree {
+            continue;
+        }
+        let deficit = c.degree - lhs_fav;
+        // Ordenar por ratio creciente `penalización / peso` de forma exacta (Dantzig LP).
+        cover.sort_unstable_by(|&(ga, wa), &(gb, wb)| cmp_ratio(ga, wa, gb, wb));
+
+        let mut rem = deficit;
+        let mut penalty: u128 = 0;
+        let mut feasible_lp = true;
+        for &(g, w) in &cover {
+            if rem == 0 {
+                break;
+            }
+            if w <= rem {
+                rem -= w;
+                match penalty.checked_add(g) {
+                    Some(p) => penalty = p,
+                    None => {
+                        feasible_lp = false;
+                        break;
+                    }
+                }
+            } else {
+                match mul_div_ceil_sound(g, rem, w).and_then(|frac| penalty.checked_add(frac)) {
+                    Some(p) => {
+                        penalty = p;
+                        rem = 0;
+                    }
+                    None => {
+                        feasible_lp = false;
+                    }
+                }
+                break;
+            }
+        }
+        if !feasible_lp || rem > 0 {
+            continue;
+        }
+        if let Ok(pen_i128) = i128::try_from(penalty) {
+            if let Some(cand_lb) = base_lb.checked_add(pen_i128) {
+                if cand_lb > best_lb {
+                    best_lb = cand_lb;
+                }
+            }
+        }
+    }
+    Some(best_lb)
+}
+
+/// Cota inferior dual independiente para problemas OPB (útil también en la ruta CNF con `--cnf`).
+pub fn objective_lower_bound(problem: &Problem) -> Option<i128> {
+    let obj_terms = problem.objective.as_ref()?;
+    let vars = problem.variables as usize;
+    let mut solver = CpSolver::new(vars, false);
+    for c in &problem.constraints {
+        let (terms, deg, _) = normalize_raw(&c.terms, i128::from(c.degree), vars);
+        if deg == 0 {
+            continue;
+        }
+        if solver.add_constraint(terms, deg, 0, false, 1).is_some() {
+            return None;
+        }
+    }
+    if solver.propagate().is_some() {
+        return None;
+    }
+    compute_root_lower_bound(&solver, obj_terms)
+}
+
 /// Resuelve un problema OPB directamente mediante Planos de Corte (sin bit-blasting a CNF),
 /// emitiendo opcionalmente una prueba VeriPB 3.0.2 nativa (`veripb --opb`).
 pub fn solve_opb<W: Write>(
@@ -1648,7 +1841,7 @@ pub fn solve_opb<W: Write>(
         let outcome = match solver.search(proof.as_deref_mut(), stop) {
             Some(true) => CpOutcome::Sat(solver.extract_model()),
             Some(false) => CpOutcome::Unsat,
-            None => CpOutcome::Stopped { best: None },
+            None => CpOutcome::Stopped { best: None, lower_bound: None },
         };
         if let Some(log) = proof.as_deref() {
             solver.stats.proof_lines = log.lines();
@@ -1662,10 +1855,10 @@ pub fn solve_opb<W: Write>(
         .map(|&(a, l)| a.checked_neg().map(|na| (na, l)))
         .collect();
     let Some(neg_obj) = neg_obj else {
-        return (CpOutcome::Stopped { best: None }, solver.stats);
+        return (CpOutcome::Stopped { best: None, lower_bound: None }, solver.stats);
     };
 
-    // Propagar asignaciones forzadas en nivel 0 antes de la heurística inicial.
+    // Propagar asignaciones forzadas en nivel 0 antes de la cota dual y la heurística inicial.
     if let Some(confl) = solver.propagate() {
         solver.analyze_and_learn(confl, proof.as_deref_mut());
         if let Some(log) = proof.as_deref() {
@@ -1673,6 +1866,10 @@ pub fn solve_opb<W: Write>(
         }
         return (CpOutcome::Unsat, solver.stats);
     }
+
+    // Cota inferior dual válida sobre restricciones originales + asignaciones de nivel 0.
+    let root_lb = compute_root_lower_bound(&solver, obj_terms);
+    solver.stats.lower_bound = root_lb;
 
     // Heurística inicial (voraz + búsqueda local acotada) antes de entrar a Planos de Corte.
     if let Some((model, cost)) = find_initial_incumbent(problem, &solver, obj_terms, stop) {
@@ -1769,7 +1966,11 @@ pub fn solve_opb<W: Write>(
                 if let Some(log) = proof.as_deref() {
                     solver.stats.proof_lines = log.lines();
                 }
-                return (CpOutcome::Stopped { best }, solver.stats);
+                let lb = match (&best, root_lb) {
+                    (Some((_, cost)), Some(lb)) => Some(lb.min(*cost)),
+                    (_, lb) => lb,
+                };
+                return (CpOutcome::Stopped { best, lower_bound: lb }, solver.stats);
             }
         }
     }

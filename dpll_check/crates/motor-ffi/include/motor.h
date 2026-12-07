@@ -80,6 +80,8 @@ void motor_stop(motor_solver *solver);
 size_t motor_model(motor_solver *solver, int32_t *out, size_t capacity);
 /* 1 si hay coste y cabe en 64 bits; 0 si no. */
 int motor_cost(motor_solver *solver, int64_t *out);
+/* 1 si hay cota inferior dual y cabe en 64 bits; 0 si no. El valor completo (128 bits) esta en motor_result_json. */
+int motor_lower_bound(motor_solver *solver, int64_t *out);
 /* Las dos cadenas valen hasta la siguiente llamada sobre el motor. Nunca devuelven NULL. */
 const char *motor_result_json(motor_solver *solver);
 const char *motor_last_error(motor_solver *solver);

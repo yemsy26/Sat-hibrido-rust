@@ -261,6 +261,26 @@ pub unsafe extern "C" fn motor_cost(solver: *mut motor_solver, out: *mut i64) ->
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn motor_lower_bound(solver: *mut motor_solver, out: *mut i64) -> c_int {
+    guarded(0, || {
+        let Some(solver) = (unsafe { solver.as_ref() }) else { return 0 };
+        let state = lock(solver);
+        let lb = state
+            .solution
+            .as_ref()
+            .and_then(|solution| solution.lower_bound)
+            .and_then(|lb| i64::try_from(lb).ok());
+        match lb {
+            Some(lb) if !out.is_null() => {
+                unsafe { *out = lb };
+                1
+            }
+            _ => 0,
+        }
+    })
+}
+
 const EMPTY: &CStr = c"";
 
 #[no_mangle]

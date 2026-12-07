@@ -266,4 +266,61 @@ fn small_knapsack_still_proves_exact_optimum() {
     assert_eq!(output.status.code(), Some(30), "{stdout}\n{stderr}");
     let last = stdout.lines().last().expect("sin salida JSON");
     assert_eq!(parse_json_i64_field(last, "cost"), Some(opt), "{last}");
+    assert_eq!(parse_json_i64_field(last, "lower_bound"), Some(opt), "{last}");
+}
+
+#[test]
+fn timeout_on_large_knapsack_reports_valid_tight_lower_bound() {
+    let scratch = Scratch::new("kp_timeout_lb");
+    let (text, _, _, _, opt) = generate_knapsack(200, 0x7788_99aa_bbcc_ddee, true);
+    let input = scratch.file("kp200_corr.opb", &text);
+    let output = motor(&["solve", &input, "--no-verify", "--json", "--timeout", "1"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let code = output.status.code();
+    assert!(matches!(code, Some(30 | 124)), "codigo inesperado {code:?}\n{stdout}\n{stderr}");
+    let last = stdout.lines().last().expect("sin salida JSON");
+    let cost = parse_json_i64_field(last, "cost").expect("sin cost en JSON");
+    let lb = parse_json_i64_field(last, "lower_bound").expect("sin lower_bound en JSON");
+    assert!(lb <= opt, "lower_bound ({lb}) sobreestimo el optimo real ({opt}): {last}");
+    assert!(lb <= cost, "lower_bound ({lb}) > cost ({cost}): {last}");
+    if code == Some(30) {
+        assert_eq!(lb, cost, "en OPTIMUM lower_bound debe igualar a cost: {last}");
+    } else {
+        // La relajacion fraccional de mochila debe dar una cota ajustada (< 2% de distancia al optimo).
+        let dual_gap_pct = (cost - lb) as f64 / (opt.abs() as f64) * 100.0;
+        assert!(dual_gap_pct < 2.0, "brecha dual demasiado amplia: {dual_gap_pct:.3}% (lb={lb}, cost={cost}, opt={opt})");
+    }
+}
+
+#[test]
+fn lower_bound_is_never_above_brute_force_optimum_on_general_opb() {
+    let mut next = generator(0x4242_cafe_babe_1234);
+    for round in 0..80 {
+        let variables = 3 + next(5);
+        let mut text = String::new();
+        let objective = random_terms(&mut next, variables);
+        text += &format!("min: {};\n", text_of(&objective));
+        let mut constraints: Vec<(Terms, u64, i64)> = Vec::new();
+        for _ in 0..1 + next(4) {
+            let (terms, relation, degree) = (random_terms(&mut next, variables), next(3), next(13) as i64 - 6);
+            text += &format!("{}{} {degree} ;\n", text_of(&terms), [">=", "<=", "="][relation as usize]);
+            constraints.push((terms, relation, degree));
+        }
+        for id in 1..=variables {
+            text += &format!("+1 x{id} +1 ~x{id} >= 1 ;\n");
+        }
+        let holds = |bits: u32| constraints.iter().all(|(terms, relation, degree)| match relation {
+            0 => sum(terms, bits) >= *degree,
+            1 => sum(terms, bits) <= *degree,
+            _ => sum(terms, bits) == *degree,
+        });
+        let Some(opt) = (0..1_u32 << variables).filter(|&b| holds(b)).map(|b| i128::from(sum(&objective, b))).min() else {
+            continue;
+        };
+        let problem = motor_core::opb::parse(&text).unwrap();
+        if let Some(lb) = motor_core::cutting_planes::objective_lower_bound(&problem) {
+            assert!(lb <= opt, "ronda {round}: lower_bound {lb} > optimo real {opt}\n{text}");
+        }
+    }
 }

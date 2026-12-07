@@ -314,6 +314,8 @@ pub struct Solution {
     /// es la mejor solucion encontrada, sin demostrar que sea optima.
     pub model: Option<Vec<i32>>,
     pub cost: Option<i128>,
+    /// Cota inferior dual garantizada del objetivo (en `Optimum` coincide con `cost`).
+    pub lower_bound: Option<i128>,
     /// El modelo se evaluo contra el problema.
     pub model_checked: bool,
     /// VeriPB acepto la prueba de UNSAT o de optimalidad.
@@ -361,10 +363,11 @@ impl Solution {
             Some(Halt::Rejected(why)) => ("\"rejected\"".to_owned(), json_string(why)),
         };
         let proof = self.proof.as_ref().map_or("null".to_owned(), |path| json_string(&path.to_string_lossy()));
+        let lower_bound = self.lower_bound.map_or_else(|| "null".to_owned(), |lb| lb.to_string());
         let stats = &self.stats;
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{}}}}}",
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{}}}}}",
             self.model_checked, self.proof_checked, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
@@ -528,7 +531,7 @@ impl Context<'_> {
         stats.trace_lines = self.gauge.lines.load(Ordering::Relaxed);
         stats.trace_truncated = self.gauge.truncated.load(Ordering::Relaxed);
         Solution {
-            status, model: None, cost: None, model_checked: false, proof_checked: false, halt,
+            status, model: None, cost: None, lower_bound: None, model_checked: false, proof_checked: false, halt,
             proof: None, elapsed: self.started.elapsed(), stats,
         }
     }
@@ -844,29 +847,40 @@ fn run_pb_cutting_planes(
     stats.trace_bytes = context.gauge.bytes.load(Ordering::Relaxed);
     stats.trace_truncated = context.gauge.truncated.load(Ordering::Relaxed);
 
-    let (best, refuted, stopped) = match outcome {
+    let root_lb = cp_stats.lower_bound;
+    let (best, refuted, stopped, stopped_lb) = match outcome {
         CpOutcome::Sat(model) => {
             if !opb::satisfies(problem, &model) {
                 let halt = Halt::Rejected("el modelo no cumple las restricciones del fichero".into());
                 return Ok(context.finish(stats, Status::Unknown, Some(halt)));
             }
-            (Some((signed(problem, &model), 0)), false, false)
+            (Some((signed(problem, &model), 0)), false, false, None)
         }
-        CpOutcome::Unsat => (None, true, false),
+        CpOutcome::Unsat => (None, true, false, None),
         CpOutcome::Optimum { model, cost } => {
             if !opb::satisfies(problem, &model) {
                 let halt = Halt::Rejected("el modelo optimo no cumple las restricciones del fichero".into());
                 return Ok(context.finish(stats, Status::Unknown, Some(halt)));
             }
-            (Some((signed(problem, &model), cost)), true, false)
+            (Some((signed(problem, &model), cost)), true, false, Some(cost))
         }
-        CpOutcome::Stopped { best } => {
+        CpOutcome::Stopped { best, lower_bound } => {
             let best_signed = best.and_then(|(m, c)| opb::satisfies(problem, &m).then(|| (signed(problem, &m), c)));
-            (best_signed, false, true)
+            (best_signed, false, true, lower_bound)
+        }
+    };
+    let clamp_lb = |lb: Option<i128>, best: &Option<(Vec<i32>, i128)>| -> Option<i128> {
+        if !objective {
+            return None;
+        }
+        match (lb, best) {
+            (Some(l), Some((_, c))) => Some(l.min(*c)),
+            (l, _) => l,
         }
     };
     if stopped {
         let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(context.halt()));
+        solution.lower_bound = clamp_lb(stopped_lb.or(root_lb), &best);
         if let Some((model, cost)) = best {
             solution.model = Some(model);
             solution.cost = objective.then_some(cost);
@@ -878,6 +892,7 @@ fn run_pb_cutting_planes(
         if context.gauge.truncated.load(Ordering::Relaxed) {
             let halt = Halt::Rejected("la traza llego a su tope y no certifica nada; sube proof_cap (--proof-cap-gib)".into());
             let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
+            solution.lower_bound = clamp_lb(root_lb, &best);
             if let Some((model, cost)) = best {
                 solution.model = Some(model);
                 solution.cost = objective.then_some(cost);
@@ -901,6 +916,7 @@ fn run_pb_cutting_planes(
             ProofCheck::Rejected(reason) => {
                 let halt = Halt::Rejected(format!("VeriPB rechazo la prueba OPB ({reason})"));
                 let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
+                solution.lower_bound = clamp_lb(root_lb, &best);
                 if let Some((model, cost)) = best {
                     solution.model = Some(model);
                     solution.cost = objective.then_some(cost);
@@ -910,6 +926,7 @@ fn run_pb_cutting_planes(
             }
             ProofCheck::Stopped => {
                 let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(context.halt()));
+                solution.lower_bound = clamp_lb(root_lb, &best);
                 if let Some((model, cost)) = best {
                     solution.model = Some(model);
                     solution.cost = objective.then_some(cost);
@@ -933,6 +950,7 @@ fn run_pb_cutting_planes(
     if let Some((model, cost)) = best {
         solution.model = Some(model);
         solution.cost = objective.then_some(cost);
+        solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
     }
     Ok(solution)
@@ -953,9 +971,18 @@ fn run_pb(problem: &opb::Problem, file: Option<&Path>, context: &Context<'_>) ->
     let wants_trace = context.certify || options.proof.is_some();
     let mut bound: Option<i128> = None;
     let mut best: Option<(Vec<i32>, i128)> = None;
+    let root_lb = cutting_planes::objective_lower_bound(problem);
     // Una solucion comprobada sigue siendo valida; lo que puede faltar es probar que es optima.
     let finish = |stats: Stats, best: Option<(Vec<i32>, i128)>, halt: Halt, objective: bool| {
         let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
+        solution.lower_bound = if objective {
+            match (root_lb, &best) {
+                (Some(lb), Some((_, c))) => Some(lb.min(*c)),
+                (lb, _) => lb,
+            }
+        } else {
+            None
+        };
         if let Some((model, cost)) = best {
             solution.model = Some(model);
             solution.cost = objective.then_some(cost);
@@ -1029,6 +1056,7 @@ fn run_pb(problem: &opb::Problem, file: Option<&Path>, context: &Context<'_>) ->
     if let Some((model, cost)) = best {
         solution.model = Some(model);
         solution.cost = objective.then_some(cost);
+        solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
     }
     Ok(solution)
