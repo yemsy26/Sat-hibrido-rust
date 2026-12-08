@@ -378,6 +378,63 @@ fn quickxplain_reduces_large_coloring_cnf_core_and_guarantees_rc20() {
 }
 
 #[test]
+fn core_labels_and_core_minimal_respect_sticky_labels_and_budget_exhaustion() {
+    let cnf = concat!(
+        "p cnf 6 9\n",
+        "5 6 0\n",
+        "c @label   regla_externa  \n",
+        "-5 6 0\n",
+        "c @label  regla_alfa \n",
+        "1 2 0\n",
+        "-1 2 0\n",
+        "c comentario normal que no borra la etiqueta activa\n",
+        "3 4 0\n",
+        "c @label regla_beta\n",
+        "1 -2 0\n",
+        "-1 -2 0\n",
+        "c @label otra_externa\n",
+        "-3 -4 0\n",
+        "3 -4 0\n",
+    );
+    let problem = Problem::dimacs(cnf).unwrap();
+
+    // Sin --core: core y core_labels son null y core_minimal es false.
+    let no_core = solve(&problem, &unchecked()).unwrap();
+    assert_eq!(no_core.status, Status::Unsat);
+    assert_eq!(no_core.exit_code(), 20);
+    assert_eq!(no_core.unsat_core, None);
+    assert_eq!(no_core.core_labels, None);
+    assert!(!no_core.core_minimal);
+    let no_core_json = no_core.to_json();
+    assert!(no_core_json.contains("\"core\":null,\"core_labels\":null,\"core_minimal\":false"), "{no_core_json}");
+
+    // Con --core y presupuesto holgado: extrae MUS exacto {3, 4, 6, 7}, core_labels sin duplicados en orden, core_minimal = true.
+    let with_core = solve(&problem, &Options { core: true, ..unchecked() }).unwrap();
+    assert_eq!(with_core.status, Status::Unsat);
+    assert_eq!(with_core.exit_code(), 20);
+    assert_eq!(with_core.unsat_core, Some(vec![3, 4, 6, 7]));
+    assert_eq!(with_core.core_labels, Some(vec!["regla_alfa".to_owned(), "regla_beta".to_owned()]));
+    assert!(with_core.core_minimal);
+    let json = with_core.to_json();
+    assert!(json.contains("\"core\":[3,4,6,7],\"core_labels\":[\"regla_alfa\",\"regla_beta\"],\"core_minimal\":true"), "{json}");
+
+    // Con core_timeout agotado (0 ms): mantiene rc = 20 (Status::Unsat) y marca core_minimal = false.
+    let exhausted = solve(
+        &problem,
+        &Options { core: true, core_timeout: Some(Duration::ZERO), ..unchecked() },
+    )
+    .unwrap();
+    assert_eq!(exhausted.status, Status::Unsat);
+    assert_eq!(exhausted.halt, None);
+    assert_eq!(exhausted.exit_code(), 20);
+    assert_eq!(exhausted.unsat_core, None);
+    assert_eq!(exhausted.core_labels, None);
+    assert!(!exhausted.core_minimal);
+    let exh_json = exhausted.to_json();
+    assert!(exh_json.contains("\"core\":null,\"core_labels\":null,\"core_minimal\":false"), "{exh_json}");
+}
+
+#[test]
 #[ignore = "requiere veripb"]
 fn a_formula_in_memory_comes_out_certified() {
     let problem = Problem::dimacs("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n").unwrap();

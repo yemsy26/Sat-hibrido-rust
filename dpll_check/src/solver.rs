@@ -21,7 +21,7 @@
 //! traductor queda dentro de lo que hay que creer.
 //!
 //! Se pueden lanzar varias resoluciones a la vez, cada una con sus hilos y sus ficheros.
-use crate::dimacs::{parse_dimacs, write_dimacs, Formula};
+use crate::dimacs::{parse_dimacs_labeled, write_dimacs, Formula};
 use crate::hybrid::cdcl::{CoreProbeResult, CubeFilter, IncrementalCoreSolver, RecubeConfig, SwarmConfig, SwarmProgress};
 use crate::hybrid::proof::PbProof;
 use crate::hybrid::{self, verify_model, HybridConfig, CongruenceStats, ParityStats, SolveStats, SymmetryStats};
@@ -107,6 +107,8 @@ enum Instance {
 #[derive(Clone, Debug)]
 pub struct Problem {
     instance: Instance,
+    // Etiquetas `@label` por clausula o restriccion (1-a-1 cuando se lee desde texto/fichero).
+    labels: Vec<Option<String>>,
     // VeriPB lee el fichero original, no una copia escrita por este programa.
     file: Option<PathBuf>,
 }
@@ -116,7 +118,7 @@ impl Problem {
         if let Some(&bad) = formula.iter().flatten().find(|&&literal| literal == 0 || literal == i32::MIN) {
             return Err(SolveError::Input(format!("Literal no valido: {bad}")));
         }
-        Ok(Self { instance: Instance::Cnf(formula), file: None })
+        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), file: None })
     }
     /// Restricciones lineales y objetivo opcional.
     pub fn pb(problem: opb::Problem) -> Result<Self, SolveError> {
@@ -127,15 +129,27 @@ impl Problem {
                 return Err(SolveError::Input(format!("Literal {literal} fuera de las {} variables", problem.variables)));
             }
         }
-        Ok(Self { instance: Instance::Pb(problem), file: None })
+        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), file: None })
     }
-    /// Texto en formato DIMACS CNF.
+    /// Texto en formato DIMACS CNF (con soporte de etiquetas `c @label <nombre>`).
     pub fn dimacs(text: &str) -> Result<Self, SolveError> {
-        Self::cnf(parse_dimacs(text).map_err(SolveError::Input)?)
+        let (_, labeled) = parse_dimacs_labeled(text).map_err(SolveError::Input)?;
+        let mut formula = Vec::with_capacity(labeled.len());
+        let mut labels = Vec::with_capacity(labeled.len());
+        for clause in labeled {
+            formula.push(clause.literals);
+            labels.push(clause.label);
+        }
+        let mut problem = Self::cnf(formula)?;
+        problem.labels = labels;
+        Ok(problem)
     }
-    /// Texto en formato OPB.
+    /// Texto en formato OPB (con soporte de etiquetas `* @label <nombre>`).
     pub fn opb(text: &str) -> Result<Self, SolveError> {
-        Self::pb(opb::parse(text).map_err(SolveError::Input)?)
+        let (pb, labels) = opb::parse_with_labels(text).map_err(SolveError::Input)?;
+        let mut problem = Self::pb(pb)?;
+        problem.labels = labels;
+        Ok(problem)
     }
     /// Lee un fichero: OPB si termina en `.opb`, DIMACS en cualquier otro caso.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SolveError> {
@@ -344,6 +358,10 @@ pub struct Solution {
     pub lower_bound: Option<i128>,
     /// Subconjunto reducido (indices 1-based) de clausulas/restricciones en conflicto si `Unsat` y `Options::core`.
     pub unsat_core: Option<Vec<usize>>,
+    /// Etiquetas `@label` unicas (en orden de aparicion) asociadas a los elementos de `unsat_core`.
+    pub core_labels: Option<Vec<String>>,
+    /// `true` unicamente cuando se completo la comprobacion de minimidad por inclusion del `unsat_core`.
+    pub core_minimal: bool,
     /// El modelo se evaluo contra el problema.
     pub model_checked: bool,
     /// VeriPB acepto la prueba de UNSAT o de optimalidad.
@@ -403,12 +421,26 @@ impl Solution {
             }
             None => "null".to_owned(),
         };
+        let core_labels = match &self.core_labels {
+            Some(labels) if !labels.is_empty() => {
+                let mut buf = String::from("[");
+                for (i, label) in labels.iter().enumerate() {
+                    if i > 0 {
+                        buf.push(',');
+                    }
+                    buf.push_str(&json_string(label));
+                }
+                buf.push(']');
+                buf
+            }
+            _ => "null".to_owned(),
+        };
         let stats = &self.stats;
         let lns_first_ms = stats.lns_first_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}"));
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
-            self.model_checked, self.proof_checked, JSON_SCHEMA_VERSION, self.elapsed.as_secs_f64() * 1000.0,
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
+            self.model_checked, self.proof_checked, JSON_SCHEMA_VERSION, self.core_minimal, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
             stats.lns_iters, stats.lns_improved, stats.lns_sub_unsat, stats.lns_sub_budget,
@@ -572,7 +604,8 @@ impl Context<'_> {
         stats.trace_lines = self.gauge.lines.load(Ordering::Relaxed);
         stats.trace_truncated = self.gauge.truncated.load(Ordering::Relaxed);
         Solution {
-            status, model: None, cost: None, lower_bound: None, unsat_core: None, model_checked: false, proof_checked: false, halt,
+            status, model: None, cost: None, lower_bound: None, unsat_core: None, core_labels: None, core_minimal: false,
+            model_checked: false, proof_checked: false, halt,
             proof: None, elapsed: self.started.elapsed(), stats,
         }
     }
@@ -626,9 +659,9 @@ fn run(problem: &Problem, options: &Options, mut extras: Extras<'_>) -> Result<S
             scope.spawn(move || watch(context, &finished));
         }
         let result = match &problem.instance {
-            Instance::Cnf(formula) => run_cnf(formula, problem.file.as_deref(), &context, extras),
+            Instance::Cnf(formula) => run_cnf(formula, &problem.labels, problem.file.as_deref(), &context, extras),
             Instance::Pb(instance) if extras.filter.is_none() && extras.recube.is_none() => {
-                run_pb(instance, problem.file.as_deref(), &context)
+                run_pb(instance, &problem.labels, problem.file.as_deref(), &context)
             }
             Instance::Pb(_) => invalid("recubing y el prefiltro no admiten un .opb"),
         };
@@ -766,7 +799,7 @@ fn preprocess_only(formula: &Formula, context: &Context<'_>, mut stats: Stats) -
 }
 
 fn run_cnf(
-    formula: &Formula, file: Option<&Path>, context: &Context<'_>, extras: Extras<'_>,
+    formula: &Formula, labels: &[Option<String>], file: Option<&Path>, context: &Context<'_>, extras: Extras<'_>,
 ) -> Result<Solution, SolveError> {
     let options = context.options;
     let variables = last_variable(formula);
@@ -797,7 +830,7 @@ fn run_cnf(
         solution.proof = options.proof.clone();
         if options.core {
             let has_parity = solution.stats.parity.equations > 0;
-            solution.unsat_core = extract_cnf_core(formula, has_parity, context);
+            apply_core_result(&mut solution, extract_cnf_core(formula, has_parity, context), labels);
             solution.elapsed = context.started.elapsed();
         }
         return Ok(solution);
@@ -821,7 +854,7 @@ fn run_cnf(
     }
     if solution.status == Status::Unsat && options.core {
         let has_parity = solution.stats.parity.equations > 0;
-        solution.unsat_core = extract_cnf_core(formula, has_parity, context);
+        apply_core_result(&mut solution, extract_cnf_core(formula, has_parity, context), labels);
         solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
@@ -949,6 +982,41 @@ where
     })
 }
 
+struct CoreExtraction {
+    core: Option<Vec<usize>>,
+    minimal: bool,
+}
+
+impl CoreExtraction {
+    fn none() -> Self {
+        Self { core: None, minimal: false }
+    }
+}
+
+fn build_core_labels(core: Option<&[usize]>, labels: &[Option<String>]) -> Option<Vec<String>> {
+    let core = core?;
+    if core.is_empty() || labels.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for &idx in core {
+        if let Some(Some(label)) = idx.checked_sub(1).and_then(|i| labels.get(i)) {
+            if !out.iter().any(|existing| existing == label) {
+                out.push(label.clone());
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn apply_core_result(solution: &mut Solution, extracted: CoreExtraction, labels: &[Option<String>]) {
+    let core_labels = build_core_labels(extracted.core.as_deref(), labels);
+    let minimal = extracted.core.as_ref().is_some_and(|c| !c.is_empty()) && extracted.minimal;
+    solution.unsat_core = extracted.core;
+    solution.core_labels = core_labels;
+    solution.core_minimal = minimal;
+}
+
 /// Reducción recursiva por bloques estilo QuickXplain (Junker, AAAI 2004) con poda guiada por
 /// conflicto: si `probe(B)` demuestra `UNSAT` devolviendo el subconjunto `used`, poda de inmediato
 /// las ramas candidatas fuera de `used`.
@@ -956,10 +1024,13 @@ where
 /// Invariante anytime: si se agota el presupuesto en mitad de la recursión, devuelve
 /// conservadoramente los candidatos pendientes sin descartar ninguno, garantizando que el
 /// resultado devuelto es SIEMPRE `UNSAT` (y jamás altera `Status::Unsat` ni el código `20`).
+/// Solo marca `minimal = true` si TODA la recursión completó sin abortos ni sondas `Unknown`.
 struct QuickXplain<'a, 'b, F> {
     guard: &'a mut CoreGuard<'b>,
     probe: F,
     best_core: Vec<usize>,
+    qx_aborted: bool,
+    qx_inconclusive: bool,
 }
 
 impl<'a, 'b, F> QuickXplain<'a, 'b, F>
@@ -969,6 +1040,12 @@ where
     fn check(&mut self, subset: &[usize]) -> CoreCheck {
         let probe = &mut self.probe;
         let verdict = self.guard.run_probe(|progress| probe(subset, progress));
+        if matches!(verdict, CoreCheck::Unknown) {
+            self.qx_inconclusive = true;
+        }
+        if self.guard.aborted {
+            self.qx_aborted = true;
+        }
         if let CoreCheck::Unsat(ref opt_used) = verdict {
             if let Some(used) = opt_used {
                 if !used.is_empty() && used.len() < self.best_core.len() {
@@ -989,6 +1066,7 @@ where
         }
         if self.guard.aborted || self.guard.budget_exhausted() {
             self.guard.aborted = true;
+            self.qx_aborted = true;
             return (cands.to_vec(), None);
         }
         if delta_nonempty {
@@ -1002,6 +1080,7 @@ where
         }
         if self.guard.aborted || self.guard.budget_exhausted() {
             self.guard.aborted = true;
+            self.qx_aborted = true;
             return (cands.to_vec(), None);
         }
 
@@ -1035,33 +1114,38 @@ where
         (d1, None)
     }
 
-    fn minimize(mut self, initial: Vec<usize>) -> Vec<usize> {
+    fn minimize(mut self, initial: Vec<usize>) -> (Vec<usize>, bool) {
         if initial.len() <= 1 {
-            return initial;
+            return (initial, true);
         }
         let (mut qx_core, _) = self.qx(&[], false, &initial);
         qx_core.sort_unstable();
         qx_core.dedup();
+        let exact_mus = !self.qx_aborted && !self.qx_inconclusive && !qx_core.is_empty();
+        if exact_mus {
+            return (qx_core, true);
+        }
         self.best_core.sort_unstable();
         self.best_core.dedup();
-        if !self.best_core.is_empty() && (qx_core.is_empty() || self.best_core.len() < qx_core.len()) {
+        let best = if !self.best_core.is_empty() && (qx_core.is_empty() || self.best_core.len() < qx_core.len()) {
             self.best_core
         } else {
             qx_core
-        }
+        };
+        (best, false)
     }
 }
 
-fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) -> Option<Vec<usize>> {
+fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) -> CoreExtraction {
     let total = formula.len();
     if total == 0 {
-        return None;
+        return CoreExtraction::none();
     }
     if let Some(pos) = formula.iter().position(Vec::is_empty) {
-        return Some(vec![pos + 1]);
+        return CoreExtraction { core: Some(vec![pos + 1]), minimal: true };
     }
     if total == 1 {
-        return Some(vec![1]);
+        return CoreExtraction { core: Some(vec![1]), minimal: true };
     }
 
     // Fórmulas con ecuaciones de paridad (XOR): QuickXplain con capa de paridad habilitada.
@@ -1078,6 +1162,8 @@ fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) 
             let qx = QuickXplain {
                 guard,
                 best_core: initial.clone(),
+                qx_aborted: false,
+                qx_inconclusive: false,
                 probe: |subset: &[usize], probe_progress: &SwarmProgress| {
                     if probe_progress.stop.load(Ordering::Acquire) {
                         return CoreCheck::Unknown;
@@ -1093,9 +1179,14 @@ fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) 
                     }
                 },
             };
-            let core = qx.minimize(initial);
-            if (guard.aborted || guard.inconclusive) && core.len() == total { None } else { Some(core) }
-        });
+            let (core, minimal) = qx.minimize(initial);
+            if (guard.aborted || guard.inconclusive) && core.len() == total {
+                None
+            } else {
+                Some(CoreExtraction { core: Some(core), minimal })
+            }
+        })
+        .unwrap_or_else(CoreExtraction::none);
     }
 
     // Ruta principal CNF: solver CDCL incremental con literales selectores (`~s_i \/ C_i`) que
@@ -1181,10 +1272,13 @@ fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) 
 
         current_local.sort_unstable();
         current_local.dedup();
+        let mut minimal = current_local.len() == 1;
         if current_local.len() > 1 && !guard.aborted && !guard.budget_exhausted() {
             let qx = QuickXplain {
                 guard,
                 best_core: best_local,
+                qx_aborted: false,
+                qx_inconclusive: false,
                 probe: |subset: &[usize], probe_progress: &SwarmProgress| {
                     match inc.solve_under_assumptions(subset, &probe_progress.stop, Some(CNF_CORE_PROBE_CONFLICTS)) {
                         CoreProbeResult::Unsat(used) => {
@@ -1196,7 +1290,9 @@ fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) 
                     }
                 },
             };
-            best_local = qx.minimize(current_local);
+            let (found, qx_minimal) = qx.minimize(current_local);
+            best_local = found;
+            minimal = qx_minimal;
         }
 
         let mut core: Vec<usize> = best_local.into_iter().map(|idx| active_orig_ids[idx]).collect();
@@ -1205,18 +1301,19 @@ fn extract_cnf_core(formula: &Formula, has_parity: bool, context: &Context<'_>) 
         if (guard.aborted || guard.inconclusive) && core.len() == total {
             None
         } else {
-            Some(core)
+            Some(CoreExtraction { core: Some(core), minimal })
         }
     })
+    .unwrap_or_else(CoreExtraction::none)
 }
 
-fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> Option<Vec<usize>> {
+fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> CoreExtraction {
     let total = problem.constraints.len();
     if total == 0 {
-        return None;
+        return CoreExtraction::none();
     }
     if total == 1 {
-        return Some(vec![1]);
+        return CoreExtraction { core: Some(vec![1]), minimal: true };
     }
     with_core_budget(context, MAX_CORE_PROBES, |guard| {
         // Paso 0: traza del DAG de derivación en `CpSolver` para descartar de golpe restricciones no usadas.
@@ -1239,38 +1336,47 @@ fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> Option<Vec
             }
         }
 
-        let qx = QuickXplain {
-            guard,
-            best_core: initial.clone(),
-            probe: |subset: &[usize], probe_progress: &SwarmProgress| {
-                if probe_progress.stop.load(Ordering::Acquire) {
-                    return CoreCheck::Unknown;
-                }
-                let sub = opb::Problem {
-                    variables: problem.variables,
-                    objective: None,
-                    constraints: subset.iter().map(|&idx| problem.constraints[idx - 1].clone()).collect(),
-                };
-                match cutting_planes::solve_opb_unsat_core_probe(&sub, Some(&probe_progress.stop), Some(OPB_CORE_PROBE_CONFLICTS)) {
-                    OpbCoreProbe::Unsat(local_used) => {
-                        let mapped: Vec<usize> = local_used
-                            .into_iter()
-                            .filter_map(|local_id| subset.get(local_id.saturating_sub(1)).copied())
-                            .collect();
-                        CoreCheck::Unsat((!mapped.is_empty()).then_some(mapped))
+        let (core, minimal) = if initial.len() <= 1 {
+            (initial, true)
+        } else if guard.aborted || guard.budget_exhausted() {
+            (initial, false)
+        } else {
+            let qx = QuickXplain {
+                guard,
+                best_core: initial.clone(),
+                qx_aborted: false,
+                qx_inconclusive: false,
+                probe: |subset: &[usize], probe_progress: &SwarmProgress| {
+                    if probe_progress.stop.load(Ordering::Acquire) {
+                        return CoreCheck::Unknown;
                     }
-                    OpbCoreProbe::Sat => CoreCheck::Sat,
-                    OpbCoreProbe::Unknown => CoreCheck::Unknown,
-                }
-            },
+                    let sub = opb::Problem {
+                        variables: problem.variables,
+                        objective: None,
+                        constraints: subset.iter().map(|&idx| problem.constraints[idx - 1].clone()).collect(),
+                    };
+                    match cutting_planes::solve_opb_unsat_core_probe(&sub, Some(&probe_progress.stop), Some(OPB_CORE_PROBE_CONFLICTS)) {
+                        OpbCoreProbe::Unsat(local_used) => {
+                            let mapped: Vec<usize> = local_used
+                                .into_iter()
+                                .filter_map(|local_id| subset.get(local_id.saturating_sub(1)).copied())
+                                .collect();
+                            CoreCheck::Unsat((!mapped.is_empty()).then_some(mapped))
+                        }
+                        OpbCoreProbe::Sat => CoreCheck::Sat,
+                        OpbCoreProbe::Unknown => CoreCheck::Unknown,
+                    }
+                },
+            };
+            qx.minimize(initial)
         };
-        let core = qx.minimize(initial);
         if (guard.aborted || guard.inconclusive) && core.len() == total {
             None
         } else {
-            Some(core)
+            Some(CoreExtraction { core: Some(core), minimal })
         }
     })
+    .unwrap_or_else(CoreExtraction::none)
 }
 
 // Juzga la traza desde fuera de la busqueda. `None`: VeriPB la acepta.
@@ -1291,6 +1397,7 @@ fn signed(problem: &opb::Problem, model: &[bool]) -> Vec<i32> {
 
 fn run_pb_cutting_planes(
     problem: &opb::Problem,
+    labels: &[Option<String>],
     file: Option<&Path>,
     context: &Context<'_>,
 ) -> Result<Solution, SolveError> {
@@ -1460,18 +1567,23 @@ fn run_pb_cutting_planes(
         solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
-        solution.unsat_core = extract_opb_core(problem, context);
+        apply_core_result(&mut solution, extract_opb_core(problem, context), labels);
         solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
 }
 
-fn run_pb(problem: &opb::Problem, file: Option<&Path>, context: &Context<'_>) -> Result<Solution, SolveError> {
+fn run_pb(
+    problem: &opb::Problem,
+    labels: &[Option<String>],
+    file: Option<&Path>,
+    context: &Context<'_>,
+) -> Result<Solution, SolveError> {
     let options = context.options;
     // Sin `--cnf`, resolvemos y certificamos OPB directamente con Planos de Corte + `veripb --opb`
     // (sin bit-blasting y sin el traductor CNF en la base de confianza).
     if options.cnf.is_none() {
-        return run_pb_cutting_planes(problem, file, context);
+        return run_pb_cutting_planes(problem, labels, file, context);
     }
     let mut stats = Stats { variables: problem.variables, clauses: problem.constraints.len(), ..Stats::default() };
     let workspace = Workspace::create()?;
@@ -1569,7 +1681,7 @@ fn run_pb(problem: &opb::Problem, file: Option<&Path>, context: &Context<'_>) ->
         solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
-        solution.unsat_core = extract_opb_core(problem, context);
+        apply_core_result(&mut solution, extract_opb_core(problem, context), labels);
         solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
@@ -1594,5 +1706,90 @@ mod tests {
     #[test]
     fn json_strings_are_escaped() {
         assert_eq!(json_string("a\"b\\c\n\u{1}ñ"), "\"a\\\"b\\\\c\\n\\u0001ñ\"");
+    }
+
+    #[test]
+    fn quickxplain_marks_core_minimal_only_when_no_probe_is_inconclusive_or_aborted() {
+        let options = Options { certify: false, core: true, ..Options::default() };
+        let progress = SwarmProgress::default();
+        let gauge = Arc::new(Gauge::default());
+        let cause = AtomicU8::new(CAUSE_NONE);
+        let context = Context {
+            options: &options,
+            certify: false,
+            cap: u64::MAX,
+            progress: &progress,
+            gauge: &gauge,
+            cause: &cause,
+            started: Instant::now(),
+        };
+
+        // 1. Todas las sondas concluyentes (MUS real = {2, 4}): minimal == true.
+        let (core_ok, min_ok) = with_core_budget(&context, 64, |guard| {
+            let qx = QuickXplain {
+                guard,
+                best_core: vec![1, 2, 3, 4],
+                qx_aborted: false,
+                qx_inconclusive: false,
+                probe: |subset: &[usize], _: &SwarmProgress| {
+                    if subset.contains(&2) && subset.contains(&4) {
+                        CoreCheck::Unsat(None)
+                    } else {
+                        CoreCheck::Sat
+                    }
+                },
+            };
+            Some(qx.minimize(vec![1, 2, 3, 4]))
+        })
+        .unwrap();
+        assert_eq!(core_ok, vec![2, 4]);
+        assert!(min_ok);
+
+        // 2. Si alguna sonda devuelve Unknown, minimal debe ser estrictamente false.
+        let (core_unk, min_unk) = with_core_budget(&context, 64, |guard| {
+            let mut calls = 0usize;
+            let qx = QuickXplain {
+                guard,
+                best_core: vec![1, 2, 3, 4],
+                qx_aborted: false,
+                qx_inconclusive: false,
+                probe: |subset: &[usize], _: &SwarmProgress| {
+                    calls += 1;
+                    if calls == 2 {
+                        return CoreCheck::Unknown;
+                    }
+                    if subset.contains(&2) && subset.contains(&4) {
+                        CoreCheck::Unsat(None)
+                    } else {
+                        CoreCheck::Sat
+                    }
+                },
+            };
+            Some(qx.minimize(vec![1, 2, 3, 4]))
+        })
+        .unwrap();
+        assert!(core_unk.contains(&2) && core_unk.contains(&4));
+        assert!(!min_unk);
+
+        // 3. Si se agota el limite de sondas (max_probes = 1), minimal debe ser false.
+        let (core_cap, min_cap) = with_core_budget(&context, 1, |guard| {
+            let qx = QuickXplain {
+                guard,
+                best_core: vec![1, 2, 3, 4],
+                qx_aborted: false,
+                qx_inconclusive: false,
+                probe: |subset: &[usize], _: &SwarmProgress| {
+                    if subset.contains(&2) && subset.contains(&4) {
+                        CoreCheck::Unsat(None)
+                    } else {
+                        CoreCheck::Sat
+                    }
+                },
+            };
+            Some(qx.minimize(vec![1, 2, 3, 4]))
+        })
+        .unwrap();
+        assert!(core_cap.contains(&2) && core_cap.contains(&4));
+        assert!(!min_cap);
     }
 }

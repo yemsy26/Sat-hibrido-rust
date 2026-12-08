@@ -67,14 +67,68 @@ pub struct CheckedProblem {
     pub constraints: Vec<RawConstraint>,
 }
 
-fn parse_opb_label_comment(raw_line: &str) -> Option<String> {
+fn parse_opb_label_directive(raw_line: &str) -> Option<Option<String>> {
     let body = raw_line.trim_start().strip_prefix('*')?.trim();
     let rest = body.strip_prefix("@label")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
     let label = rest.trim();
-    (!label.is_empty()).then(|| label.to_owned())
+    Some((!label.is_empty()).then(|| label.to_owned()))
+}
+
+/// Divide el texto `.opb` en sentencias terminadas en `;`, asociando a cada una la etiqueta
+/// persistente activa `* @label <nombre>` (vigente hasta encontrar otra etiqueta `@label`;
+/// `None` antes de la primera etiqueta).
+fn tokenize_opb_statements(text: &str) -> Result<Vec<(Vec<(&str, usize)>, Option<String>)>, String> {
+    let mut statements: Vec<(Vec<(&str, usize)>, Option<String>)> = Vec::new();
+    let mut current: Vec<(&str, usize)> = Vec::new();
+    let mut active_label: Option<String> = None;
+    let mut current_label: Option<String> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.trim_start().starts_with('*') {
+            if let Some(label_update) = parse_opb_label_directive(raw_line) {
+                active_label = label_update;
+            }
+            continue;
+        }
+        let mut rest = raw_line;
+        while let Some((before, after)) = rest.split_once(';') {
+            for tok in before.split_whitespace() {
+                if current.is_empty() {
+                    current_label = active_label.clone();
+                }
+                current.push((tok, line_no));
+            }
+            if !current.is_empty() {
+                statements.push((std::mem::take(&mut current), current_label.take()));
+            }
+            rest = after;
+        }
+        for tok in rest.split_whitespace() {
+            if current.is_empty() {
+                current_label = active_label.clone();
+            }
+            current.push((tok, line_no));
+        }
+    }
+    if !current.is_empty() {
+        let last_line = current.last().unwrap().1;
+        let section = if current[0].0.starts_with("min:") || current[0].0.starts_with("max:") {
+            "objetivo".to_string()
+        } else {
+            "ultima restriccion".to_string()
+        };
+        return Err(format_ctx(
+            last_line,
+            &section,
+            "la declaracion no termina en ';'",
+            "termina cada objetivo y cada restriccion con ';'",
+        ));
+    }
+    Ok(statements)
 }
 
 fn format_ctx(line: usize, section: &str, message: &str, hint: &str) -> String {
@@ -187,45 +241,18 @@ fn parse_terms(tokens: &[(&str, usize)], section: &str, variables: &mut u32) -> 
 }
 
 pub fn parse(text: &str) -> Result<Problem, String> {
+    parse_with_labels(text).map(|(problem, _)| problem)
+}
+
+/// Parsea un fichero `.opb` devolviendo el [`Problem`] normalizado junto con la etiqueta
+/// persistente `* @label` correspondiente a cada restriccion de `problem.constraints` (1-a-1).
+pub fn parse_with_labels(text: &str) -> Result<(Problem, Vec<Option<String>>), String> {
     let mut problem = Problem::default();
-    let mut statements: Vec<Vec<(&str, usize)>> = Vec::new();
-    let mut current: Vec<(&str, usize)> = Vec::new();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        if raw_line.trim_start().starts_with('*') {
-            continue;
-        }
-        let mut rest = raw_line;
-        while let Some((before, after)) = rest.split_once(';') {
-            for tok in before.split_whitespace() {
-                current.push((tok, line_no));
-            }
-            if !current.is_empty() {
-                statements.push(std::mem::take(&mut current));
-            }
-            rest = after;
-        }
-        for tok in rest.split_whitespace() {
-            current.push((tok, line_no));
-        }
-    }
-    if !current.is_empty() {
-        let last_line = current.last().unwrap().1;
-        let section = if current[0].0.starts_with("min:") || current[0].0.starts_with("max:") {
-            "objetivo".to_string()
-        } else {
-            "ultima restriccion".to_string()
-        };
-        return Err(format_ctx(
-            last_line,
-            &section,
-            "la declaracion no termina en ';'",
-            "termina cada objetivo y cada restriccion con ';'",
-        ));
-    }
+    let mut labels: Vec<Option<String>> = Vec::new();
+    let statements = tokenize_opb_statements(text)?;
 
     let mut constraint_no = 0usize;
-    for stmt in statements {
+    for (stmt, label) in statements {
         let (first_tok, first_line) = stmt[0];
         if first_tok == "max:" || first_tok.starts_with("max:") {
             return Err(format_ctx(
@@ -296,12 +323,20 @@ pub fn parse(text: &str) -> Result<Problem, String> {
             )
         })?;
         match *relation {
-            ">=" => problem.constraints.push(Constraint { terms, degree }),
-            "<=" => problem.constraints.push(Constraint { terms: flip(&terms)?, degree: negative }),
+            ">=" => {
+                problem.constraints.push(Constraint { terms, degree });
+                labels.push(label);
+            }
+            "<=" => {
+                problem.constraints.push(Constraint { terms: flip(&terms)?, degree: negative });
+                labels.push(label);
+            }
             "=" => {
                 // Mismo orden que VeriPB 3.0 (`>=` primero, `<=` después) para que los IDs coincidan 1-a-1.
                 problem.constraints.push(Constraint { terms: terms.clone(), degree });
+                labels.push(label.clone());
                 problem.constraints.push(Constraint { terms: flip(&terms)?, degree: negative });
+                labels.push(label);
             }
             ">" => {
                 return Err(format_ctx(
@@ -337,61 +372,15 @@ pub fn parse(text: &str) -> Result<Problem, String> {
             }
         }
     }
-    Ok(problem)
+    Ok((problem, labels))
 }
 
 /// Parsea un fichero `.opb` conservando cada restriccion original (`>=`, `<=`, `=`), su indice
-/// 1-based y la etiqueta previa `* @label <nombre>` si existe, aplicando las mismas reglas de
+/// 1-based y la etiqueta persistente `* @label <nombre>` activa, aplicando las mismas reglas de
 /// validacion que [`parse`].
 pub fn parse_checked(text: &str) -> Result<CheckedProblem, String> {
     let mut problem = CheckedProblem::default();
-    let mut statements: Vec<(Vec<(&str, usize)>, Option<String>)> = Vec::new();
-    let mut current: Vec<(&str, usize)> = Vec::new();
-    let mut pending_label: Option<String> = None;
-    let mut current_label: Option<String> = None;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        if raw_line.trim_start().starts_with('*') {
-            if let Some(label) = parse_opb_label_comment(raw_line) {
-                pending_label = Some(label);
-            }
-            continue;
-        }
-        let mut rest = raw_line;
-        while let Some((before, after)) = rest.split_once(';') {
-            for tok in before.split_whitespace() {
-                if current.is_empty() && current_label.is_none() {
-                    current_label = pending_label.take();
-                }
-                current.push((tok, line_no));
-            }
-            if !current.is_empty() {
-                statements.push((std::mem::take(&mut current), current_label.take()));
-            }
-            rest = after;
-        }
-        for tok in rest.split_whitespace() {
-            if current.is_empty() && current_label.is_none() {
-                current_label = pending_label.take();
-            }
-            current.push((tok, line_no));
-        }
-    }
-    if !current.is_empty() {
-        let last_line = current.last().unwrap().1;
-        let section = if current[0].0.starts_with("min:") || current[0].0.starts_with("max:") {
-            "objetivo".to_string()
-        } else {
-            "ultima restriccion".to_string()
-        };
-        return Err(format_ctx(
-            last_line,
-            &section,
-            "la declaracion no termina en ';'",
-            "termina cada objetivo y cada restriccion con ';'",
-        ));
-    }
+    let statements = tokenize_opb_statements(text)?;
 
     let mut constraint_no = 0usize;
     for (stmt, label) in statements {

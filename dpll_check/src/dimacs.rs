@@ -8,23 +8,25 @@ pub struct LabeledClause {
     pub label: Option<String>,
 }
 
-fn parse_label_comment(comment_body: &str) -> Option<String> {
+fn parse_label_directive(comment_body: &str) -> Option<Option<String>> {
     let trimmed = comment_body.trim();
     let rest = trimmed.strip_prefix("@label")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
     let label = rest.trim();
-    (!label.is_empty()).then(|| label.to_owned())
+    Some((!label.is_empty()).then(|| label.to_owned()))
 }
 
-/// Lee una formula DIMACS conservando las etiquetas `c @label <nombre>` previas a cada clausula
-/// y devuelve `(variables, clausulas_etiquetadas)`.
+/// Lee una formula DIMACS conservando las etiquetas persistentes `c @label <nombre>`:
+/// cada etiqueta aplica a todas las clausulas siguientes hasta encontrar otra etiqueta `@label`
+/// (las clausulas anteriores a la primera etiqueta tienen `None`).
 pub fn parse_dimacs_labeled(text: &str) -> Result<(u32, Vec<LabeledClause>), String> {
     let mut clauses = Vec::new();
     let mut current = Vec::new();
-    let mut pending_label: Option<String> = None;
+    let mut active_label: Option<String> = None;
     let mut current_label: Option<String> = None;
+    let mut clause_started = false;
     let mut variables: u32 = 0;
 
     for line in text.lines() {
@@ -37,8 +39,8 @@ pub fn parse_dimacs_labeled(text: &str) -> Result<(u32, Vec<LabeledClause>), Str
         }
         if let Some(rest) = trimmed.strip_prefix('c') {
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                if let Some(label) = parse_label_comment(rest) {
-                    pending_label = Some(label);
+                if let Some(label_update) = parse_label_directive(rest) {
+                    active_label = label_update;
                 }
                 continue;
             }
@@ -50,12 +52,12 @@ pub fn parse_dimacs_labeled(text: &str) -> Result<(u32, Vec<LabeledClause>), Str
                     variables = variables.max(v);
                 }
             }
-            pending_label = None;
             continue;
         }
         for token in trimmed.split_whitespace() {
-            if current.is_empty() && current_label.is_none() {
-                current_label = pending_label.take();
+            if !clause_started {
+                current_label = active_label.clone();
+                clause_started = true;
             }
             let literal: i32 = token.parse().map_err(|_| format!("Literal no valido: {token}"))?;
             if literal == i32::MIN {
@@ -66,6 +68,7 @@ pub fn parse_dimacs_labeled(text: &str) -> Result<(u32, Vec<LabeledClause>), Str
                     literals: std::mem::take(&mut current),
                     label: current_label.take(),
                 });
+                clause_started = false;
             } else {
                 variables = variables.max(literal.unsigned_abs());
                 current.push(literal);

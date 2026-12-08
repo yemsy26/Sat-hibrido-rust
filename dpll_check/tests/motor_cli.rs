@@ -733,9 +733,9 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
     // 2. OPB valido con >=, <= y = producido por `motor solve --model` -> codigo 0 con coste exacto.
     let opb_text = concat!(
         "min: +5 x1 +3 x2 +2 x3 ;\n",
+        "+1 x1 +1 x2 +1 x3 = 1 ;\n",
         "* @label cap_peso\n",
         "+4 x1 +5 x2 <= 6 ;\n",
-        "+1 x1 +1 x2 +1 x3 = 1 ;\n",
         "* @label cobertura_min\n",
         "+1 x3 >= 1 ;\n",
         "+1 x1 +1 x3 >= 1 ;\n",
@@ -751,7 +751,7 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
         "{\"schema\":1,\"ok\":true,\"cost\":2,\"violated\":[],\"violated_total\":0}"
     );
 
-    // 3. OPB con violaciones en <=, = y >=, etiquetas `* @label` y `null` cuando falta -> codigo 1.
+    // 3. OPB con violaciones en =, <= y >=, `null` antes de la primera etiqueta y etiquetas `* @label` persistentes -> codigo 1.
     let bad_opb_model = scratch.file("bad_opb.modelo", "v x1 x2 -x3\n");
     let fail_opb = motor(&["check", &opb_path, &bad_opb_model, "--json"]);
     let (fail_opb_out, fail_opb_err) = text(&fail_opb);
@@ -760,18 +760,18 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
         fail_opb_out.trim(),
         concat!(
             "{\"schema\":1,\"ok\":false,\"cost\":8,\"violated\":[",
-            "{\"index\":1,\"label\":\"cap_peso\",\"value\":9,\"op\":\"<=\",\"bound\":6},",
-            "{\"index\":2,\"label\":null,\"value\":2,\"op\":\"=\",\"bound\":1},",
+            "{\"index\":1,\"label\":null,\"value\":2,\"op\":\"=\",\"bound\":1},",
+            "{\"index\":2,\"label\":\"cap_peso\",\"value\":9,\"op\":\"<=\",\"bound\":6},",
             "{\"index\":3,\"label\":\"cobertura_min\",\"value\":0,\"op\":\">=\",\"bound\":1}",
             "],\"violated_total\":3}"
         )
     );
 
-    // 4. CNF con 135 clausulas incumplidas, `c @label` y tope estricto de 100 en `violated` -> codigo 1.
+    // 4. CNF con 135 clausulas incumplidas, `null` antes de la primera etiqueta, `c @label` persistente y tope de 100 -> codigo 1.
     let mut big_cnf = String::from("p cnf 2 135\n");
     for i in 1..=135 {
-        if i == 1 {
-            big_cnf.push_str("c @label primera_clausula\n");
+        if i == 2 {
+            big_cnf.push_str("c @label bloque_a\n");
         } else if i == 100 {
             big_cnf.push_str("c @label centesima\n");
         }
@@ -786,8 +786,9 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
     assert!(line.starts_with("{\"schema\":1,\"ok\":false,\"cost\":null,\"violated\":["), "{line}");
     assert!(line.ends_with("],\"violated_total\":135}"), "{line}");
     assert_eq!(line.matches("\"index\":").count(), 100, "violated debe truncarse a 100 elementos: {line}");
-    assert!(line.contains("{\"index\":1,\"label\":\"primera_clausula\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
-    assert!(line.contains("{\"index\":2,\"label\":null,\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
+    assert!(line.contains("{\"index\":1,\"label\":null,\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
+    assert!(line.contains("{\"index\":2,\"label\":\"bloque_a\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
+    assert!(line.contains("{\"index\":3,\"label\":\"bloque_a\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
     assert!(line.contains("{\"index\":100,\"label\":\"centesima\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
     assert!(!line.contains("\"index\":101"), "{line}");
 
@@ -832,4 +833,106 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
         let out = motor(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: out={} err={}", text(&out).0, text(&out).1);
     }
+}
+
+#[test]
+fn cli_core_emits_deduped_core_labels_and_core_minimal_for_cnf_and_opb() {
+    let scratch = Scratch::new("b2_core_labels");
+
+    // 1. CNF con clausula previa sin etiqueta + etiquetas persistentes repetidas en el nucleo + ruido etiquetado fuera.
+    let cnf_text = concat!(
+        "p cnf 5 7\n",
+        "4 5 0\n",
+        "c @label   turno_manana  \n",
+        "1 2 0\n",
+        "-1 2 0\n",
+        "c @label ruido_fuera\n",
+        "3 4 0\n",
+        "c @label   turno_tarde\n",
+        "1 -2 0\n",
+        "-1 -2 0\n",
+        "c @label mas_ruido\n",
+        "-3 5 0\n",
+    );
+    let cnf_path = scratch.file("labeled.cnf", cnf_text);
+    let cnf_out = motor(&["solve", &cnf_path, "--no-verify", "--core", "--json"]);
+    assert_eq!(cnf_out.status.code(), Some(20), "{}", text(&cnf_out).1);
+    let cnf_line = text(&cnf_out).0;
+    assert!(cnf_line.contains("\"schema\":1"), "{cnf_line}");
+    assert!(cnf_line.contains("\"core\":[2,3,5,6]"), "{cnf_line}");
+    assert!(cnf_line.contains("\"core_labels\":[\"turno_manana\",\"turno_tarde\"]"), "{cnf_line}");
+    assert!(cnf_line.contains("\"core_minimal\":true"), "{cnf_line}");
+
+    // 2. CNF UNSAT sin etiquetas -> core_labels: null y core_minimal: true.
+    let unlabeled_path = scratch.file("unlabeled.cnf", UNSAT);
+    let unlabeled_out = motor(&["solve", &unlabeled_path, "--no-verify", "--core", "--json"]);
+    assert_eq!(unlabeled_out.status.code(), Some(20));
+    let unl_line = text(&unlabeled_out).0;
+    assert!(unl_line.contains("\"core_labels\":null"), "{unl_line}");
+    assert!(unl_line.contains("\"core_minimal\":true"), "{unl_line}");
+
+    // 3. OPB con restriccion previa sin etiqueta + `* @label` persistente + igualdad `=` en el nucleo.
+    let opb_text = concat!(
+        "+1 x4 +1 x5 >= 1 ;\n",
+        "* @label   cupo_exacto  \n",
+        "+1 x1 +1 x2 = 1 ;\n",
+        "* @label ruido_opb\n",
+        "+1 x3 +1 x4 >= 1 ;\n",
+        "* @label demanda_min\n",
+        "+1 x1 +1 x2 >= 2 ;\n",
+        "+1 x5 >= 1 ;\n",
+    );
+    let opb_path = scratch.file("labeled.opb", opb_text);
+    let opb_out = motor(&["solve", &opb_path, "--no-verify", "--core", "--json"]);
+    assert_eq!(opb_out.status.code(), Some(20), "{}", text(&opb_out).1);
+    let opb_line = text(&opb_out).0;
+    assert!(opb_line.contains("\"schema\":1"), "{opb_line}");
+    assert!(opb_line.contains("\"core\":[3,5]"), "{opb_line}");
+    assert!(opb_line.contains("\"core_labels\":[\"cupo_exacto\",\"demanda_min\"]"), "{opb_line}");
+    assert!(opb_line.contains("\"core_minimal\":true"), "{opb_line}");
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn labeled_unsat_core_remains_certified_by_veripb_for_cnf_and_opb() {
+    let scratch = Scratch::new("b2_veripb");
+
+    let cnf_path = scratch.file(
+        "v.cnf",
+        concat!(
+            "p cnf 3 5\n",
+            "c @label regla_uno\n",
+            "1 2 0\n",
+            "-1 2 0\n",
+            "c @label regla_dos\n",
+            "1 -2 0\n",
+            "-1 -2 0\n",
+            "c @label extra\n",
+            "3 0\n",
+        ),
+    );
+    let cnf_out = motor(&["solve", &cnf_path, "--core", "--json"]);
+    assert_eq!(cnf_out.status.code(), Some(20), "{}", text(&cnf_out).1);
+    let cnf_line = text(&cnf_out).0;
+    assert!(cnf_line.contains("\"proof_checked\":true"), "{cnf_line}");
+    assert!(cnf_line.contains("\"core_labels\":[\"regla_uno\",\"regla_dos\"]"), "{cnf_line}");
+    assert!(cnf_line.contains("\"core_minimal\":true"), "{cnf_line}");
+
+    let opb_path = scratch.file(
+        "v.opb",
+        concat!(
+            "* @label techo\n",
+            "+1 x1 +1 x2 <= 1 ;\n",
+            "* @label relleno\n",
+            "+1 x3 >= 1 ;\n",
+            "* @label suelo\n",
+            "+1 x1 +1 x2 >= 2 ;\n",
+        ),
+    );
+    let opb_out = motor(&["solve", &opb_path, "--core", "--json"]);
+    assert_eq!(opb_out.status.code(), Some(20), "{}", text(&opb_out).1);
+    let opb_line = text(&opb_out).0;
+    assert!(opb_line.contains("\"proof_checked\":true"), "{opb_line}");
+    assert!(opb_line.contains("\"core_labels\":[\"techo\",\"suelo\"]"), "{opb_line}");
+    assert!(opb_line.contains("\"core_minimal\":true"), "{opb_line}");
 }
