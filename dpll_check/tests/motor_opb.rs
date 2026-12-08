@@ -1242,17 +1242,17 @@ fn hint_primal_bound_is_never_worse_in_opb_and_wbo_even_under_short_timeout() {
         "el coste final ({final_cost}) no puede empeorar el hint factible ({hint_cost})"
     );
 
-    // 2. WBO con reglas blandas y hint factible suboptimo (coste 13 -> mejora hasta optimo 10).
+    // 2. WBO con reglas blandas y hint factible suboptimo (coste 13 < 20 -> mejora hasta optimo 10).
     let wbo_text = concat!(
         "min: +2 x1 +1 x2 ;\n",
-        "soft: 6 ;\n",
+        "soft: 20 ;\n",
         "[5] +1 ~x1 >= 1 ;\n",
         "+1 x1 +1 x2 >= 1 ;\n",
         "+1 x3 = 1 ;\n",
         "* @label pref_barata\n",
         "[3] +1 ~x2 >= 1 ;\n",
         "* @label pref_default\n",
-        "[] +1 x1 +1 x2 >= 2 ;\n",
+        "[6] +1 x1 +1 x2 >= 2 ;\n",
     );
     let wbo_prob = Problem::wbo(wbo_text).unwrap();
     let wbo_events: Arc<Mutex<Vec<i128>>> = Arc::new(Mutex::new(Vec::new()));

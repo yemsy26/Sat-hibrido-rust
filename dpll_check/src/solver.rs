@@ -442,7 +442,7 @@ impl Problem {
         problem.warnings = parsed.warnings;
         Ok(problem)
     }
-    /// Texto en formato OPB o WBO extendido (con `* @label <nombre>`, `[<peso>] ... ;` y `soft: [<peso>] ;`).
+    /// Texto en formato OPB o WBO extendido (con `* @label <nombre>`, `[<peso>] ... ;` y tope `soft: [<tope>] ;`).
     pub fn opb(text: &str) -> Result<Self, SolveError> {
         let wbo = opb::parse_wbo(text).map_err(SolveError::Input)?;
         let (pb, hard_labels, hard_constraints, soft_aux_vars) =
@@ -1857,9 +1857,6 @@ fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> CoreExtrac
     if total == 0 {
         return CoreExtraction::none();
     }
-    if total == 1 {
-        return CoreExtraction { core: Some(vec![1]), minimal: true };
-    }
     with_core_budget(context, MAX_CORE_PROBES, |guard| {
         // Paso 0: traza del DAG de derivación en `CpSolver` para descartar de golpe restricciones no usadas.
         let mut initial: Vec<usize> = (1..=total).collect();
@@ -1875,10 +1872,12 @@ fn extract_opb_core(problem: &opb::Problem, context: &Context<'_>) -> CoreExtrac
                 OpbCoreProbe::Unknown => CoreCheck::Unknown,
             }
         });
-        if let CoreCheck::Unsat(Some(used)) = initial_verdict {
-            if !used.is_empty() && used.len() < initial.len() {
+        match initial_verdict {
+            CoreCheck::Sat => return None,
+            CoreCheck::Unsat(Some(used)) if !used.is_empty() && used.len() < initial.len() => {
                 initial = used;
             }
+            _ => {}
         }
 
         let (core, minimal) = if initial.len() <= 1 {

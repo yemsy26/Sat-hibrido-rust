@@ -89,6 +89,8 @@ pub struct WboProblem {
     pub soft: Vec<SoftConstraint>,
     /// `true` si aparecio la cabecera `soft:` o al menos una restriccion blanda `[peso]`.
     pub has_soft: bool,
+    /// Tope estricto de coste declarado en `soft: N ;` (solo son admisibles soluciones con `cost < N`).
+    pub soft_top: Option<i64>,
     /// Avisos no fatales detectados durante la lectura/analisis (variables sin usar, restricciones triviales, etc.).
     pub warnings: Vec<Warning>,
 }
@@ -557,12 +559,11 @@ pub fn parse_with_labels(text: &str) -> Result<(Problem, Vec<Option<String>>), S
 }
 
 /// Parsea un fichero `.opb` o `.wbo` conservando restricciones duras originales (`>=`, `<=`, `=`),
-/// restricciones blandas con peso (`[<peso>] <restriccion> ;` y cabecera opcional `soft: [<peso>] ;`)
+/// restricciones blandas con peso (`[<peso>] <restriccion> ;` y cabecera opcional `soft: [<tope>] ;`)
 /// y las etiquetas persistentes `* @label <nombre>`.
 pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
     let mut problem = WboProblem::default();
     let (statements, declared_vars) = tokenize_opb_statements(text)?;
-    let mut default_soft_weight: Option<i64> = None;
     let mut saw_soft_header = false;
     let mut constraint_no = 0usize;
     let mut used_vec: Vec<bool> = match declared_vars {
@@ -630,7 +631,7 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
                     first_line,
                     "cabecera soft:",
                     "mas de una declaracion 'soft:'",
-                    "deja una sola cabecera 'soft: [<peso>] ;' en el archivo",
+                    "deja una sola cabecera 'soft: [<tope>] ;' en el archivo",
                 ));
             }
             saw_soft_header = true;
@@ -645,32 +646,32 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
                     rest_tokens[1].1,
                     "cabecera soft:",
                     "demasiados tokens en la declaracion 'soft:'",
-                    "usa 'soft: ;' o 'soft: <peso_entero_positivo> ;'",
+                    "usa 'soft: ;' o 'soft: <tope_entero> ;'",
                 ));
             }
-            if let Some(&(w_tok, w_line)) = rest_tokens.first() {
-                let w: i64 = w_tok.parse().map_err(|_| {
+            if let Some(&(top_tok, top_line)) = rest_tokens.first() {
+                let top: i64 = top_tok.parse().map_err(|_| {
                     format_ctx(
-                        w_line,
+                        top_line,
                         "cabecera soft:",
-                        &format!("peso blando por defecto no valido '{w_tok}'"),
-                        "usa un entero positivo en 'soft: <peso> ;'",
+                        &format!("tope de coste no valido '{top_tok}'"),
+                        "usa 'soft: ;' o 'soft: <tope_entero> ;' (ej. 'soft: 100 ;')",
                     )
                 })?;
-                if w <= 0 {
+                if top.checked_sub(1).and_then(i64::checked_neg).is_none() {
                     return Err(format_ctx(
-                        w_line,
+                        top_line,
                         "cabecera soft:",
-                        &format!("el peso blando por defecto debe ser > 0 (recibido {w})"),
-                        "usa un entero estrictamente positivo en 'soft: <peso> ;'",
+                        &format!("tope de coste fuera de rango ({top})"),
+                        "usa un entero >= -9223372036854775806 en 'soft: <tope> ;'",
                     ));
                 }
-                default_soft_weight = Some(w);
+                problem.soft_top = Some(top);
             }
             continue;
         }
 
-        // Detectar prefijo de restriccion blanda `[<peso>]` (o `[ <peso> ]`, `[<peso>]+1 ...`, o `[]` con peso por defecto).
+        // Detectar prefijo de restriccion blanda `[<peso>]` (o `[ <peso> ]`, `[<peso>]+1 ...`).
         let mut owned_body: Vec<(&str, usize)> = Vec::new();
         let (soft_weight, body_slice): (Option<i64>, &[(&str, usize)]) = if first_tok.starts_with('[') {
             problem.has_soft = true;
@@ -720,14 +721,12 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
                 };
             let trimmed = raw_inner.trim();
             let w = if trimmed.is_empty() {
-                default_soft_weight.ok_or_else(|| {
-                    format_ctx(
-                        first_line,
-                        "restriccion blanda",
-                        "falta peso dentro de '[]' y no hay cabecera 'soft: <peso> ;'",
-                        "escribe '[<peso>] <restriccion> ;' o declara 'soft: <peso> ;'",
-                    )
-                })?
+                return Err(format_ctx(
+                    first_line,
+                    "restriccion blanda",
+                    "falta el peso entero dentro de '[]'",
+                    "escribe '[<peso>] <restriccion> ;' con un entero positivo (ej. '[10] +1 x1 >= 1 ;'); 'soft: N ;' fija el tope maximo de coste, no un peso por defecto",
+                ));
             } else {
                 let parsed: i64 = trimmed.parse().map_err(|_| {
                     format_ctx(
@@ -1046,6 +1045,25 @@ pub fn compile_wbo_to_pb(
             obj.push((s.weight, aux_lit));
         }
         pb.objective = (!obj.is_empty()).then_some(obj);
+    }
+
+    // Tope estricto de coste `soft: N ;` -> exige `cost <= N - 1`, es decir `-cost >= -(N - 1)`.
+    if let Some(top) = wbo.soft_top {
+        let max_cost = top.checked_sub(1).ok_or_else(|| {
+            "tope de coste 'soft:' fuera de rango al calcular N - 1. Sugerencia: usa un entero >= -9223372036854775806".to_string()
+        })?;
+        match &pb.objective {
+            Some(obj_terms) if !obj_terms.is_empty() => {
+                let (neg_terms, neg_degree) = flip_terms_checked(obj_terms, max_cost)?;
+                pb.constraints.push(Constraint { terms: neg_terms, degree: neg_degree });
+            }
+            _ => {
+                // Sin terminos de coste (coste total siempre 0): admisible solo si 0 <= N - 1 (N > 0).
+                if max_cost < 0 {
+                    pb.constraints.push(Constraint { terms: Vec::new(), degree: 1 });
+                }
+            }
+        }
     }
 
     Ok((pb, hard_labels, hard_count, soft_aux_vars))

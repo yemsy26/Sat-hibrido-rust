@@ -941,11 +941,11 @@ fn labeled_unsat_core_remains_certified_by_veripb_for_cnf_and_opb() {
 fn wbo_soft_constraints_optimum_cost_soft_violated_and_check_consistency() {
     let scratch = Scratch::new("b3_wbo");
 
-    // 1. WBO con objetivo `min:`, cabecera `soft: 6 ;`, duras (`>=`, `=`), blandas `[peso]` y `[]` y `* @label`.
+    // 1. WBO con objetivo `min:`, cabecera `soft: 20 ;` (tope estricto cost < 20), duras (`>=`, `=`), blandas `[peso]` y `* @label`.
     let wbo_text = concat!(
         "* WBO completo con objetivo base, cabecera soft: y etiquetas\n",
         "min: +2 x1 +1 x2 ;\n",
-        "soft: 6 ;\n",
+        "soft: 20 ;\n",
         "[5] +1 ~x1 >= 1 ;\n",
         "* @label cobertura_dura\n",
         "+1 x1 +1 x2 >= 1 ;\n",
@@ -953,7 +953,7 @@ fn wbo_soft_constraints_optimum_cost_soft_violated_and_check_consistency() {
         "* @label pref_barata\n",
         "[3] +1 ~x2 >= 1 ;\n",
         "* @label pref_default\n",
-        "[] +1 x1 +1 x2 >= 2 ;\n",
+        "[6] +1 x1 +1 x2 >= 2 ;\n",
         "* @label pref_eq\n",
         "[4] +1 x2 +1 x3 = 1 ;\n",
     );
@@ -1146,19 +1146,19 @@ fn wcnf_maxsat2022_and_legacy_optimum_unsat_core_and_check() {
 fn wbo_and_wcnf_optimum_and_unsat_are_certified_by_veripb() {
     let scratch = Scratch::new("b3_veripb");
 
-    // 1. WBO optimo certificado por VeriPB.
+    // 1. WBO optimo certificado por VeriPB con tope admisible `soft: 11 ;` (coste optimo 10 < 11).
     let wbo_opt = scratch.file(
         "opt.wbo",
         concat!(
             "min: +2 x1 +1 x2 ;\n",
-            "soft: 6 ;\n",
+            "soft: 11 ;\n",
             "[5] +1 ~x1 >= 1 ;\n",
             "+1 x1 +1 x2 >= 1 ;\n",
             "+1 x3 = 1 ;\n",
             "* @label pref_barata\n",
             "[3] +1 ~x2 >= 1 ;\n",
             "* @label pref_default\n",
-            "[] +1 x1 +1 x2 >= 2 ;\n",
+            "[6] +1 x1 +1 x2 >= 2 ;\n",
         ),
     );
     let out_wbo = motor(&["solve", &wbo_opt, "--json"]);
@@ -1166,6 +1166,26 @@ fn wbo_and_wcnf_optimum_and_unsat_are_certified_by_veripb() {
     assert_eq!(out_wbo.status.code(), Some(30), "{wbo_line}\n{wbo_err}");
     assert!(wbo_line.contains("\"proof_checked\":true"), "{wbo_line}");
     assert!(wbo_line.contains("\"cost\":10"), "{wbo_line}");
+    assert!(wbo_line.contains("\"lower_bound\":10"), "{wbo_line}");
+
+    // 1b. Mismo WBO con tope `soft: 10 ;` (ninguna solucion tiene coste < 10) -> UNSAT certificado por VeriPB.
+    let wbo_unsat_top = scratch.file(
+        "unsat_top.wbo",
+        concat!(
+            "min: +2 x1 +1 x2 ;\n",
+            "soft: 10 ;\n",
+            "[5] +1 ~x1 >= 1 ;\n",
+            "+1 x1 +1 x2 >= 1 ;\n",
+            "+1 x3 = 1 ;\n",
+            "[3] +1 ~x2 >= 1 ;\n",
+            "[6] +1 x1 +1 x2 >= 2 ;\n",
+        ),
+    );
+    let out_wbo_top = motor(&["solve", &wbo_unsat_top, "--json"]);
+    let (top_line, top_err) = text(&out_wbo_top);
+    assert_eq!(out_wbo_top.status.code(), Some(20), "{top_line}\n{top_err}");
+    assert!(top_line.contains("\"status\":\"UNSAT\""), "{top_line}");
+    assert!(top_line.contains("\"proof_checked\":true"), "{top_line}");
 
     // 2. WCNF MaxSAT 2022 optimo certificado por VeriPB.
     let wcnf_opt = scratch.file(
@@ -1247,14 +1267,14 @@ fn cli_hint_guides_cnf_opb_wbo_and_handles_infeasible_and_bad_hints() {
         "opt.wbo",
         concat!(
             "min: +2 x1 +1 x2 ;\n",
-            "soft: 6 ;\n",
+            "soft: 20 ;\n",
             "[5] +1 ~x1 >= 1 ;\n",
             "+1 x1 +1 x2 >= 1 ;\n",
             "+1 x3 = 1 ;\n",
             "* @label pref_barata\n",
             "[3] +1 ~x2 >= 1 ;\n",
             "* @label pref_default\n",
-            "[] +1 x1 +1 x2 >= 2 ;\n",
+            "[6] +1 x1 +1 x2 >= 2 ;\n",
         ),
     );
     let wbo_hint = scratch.file("wbo_hint.modelo", "v x1 -x2 x3 +x999\n");
@@ -1323,12 +1343,12 @@ fn cli_hint_on_unsat_and_opb_wbo_wcnf_remains_certified_by_veripb() {
         "opt.wbo",
         concat!(
             "min: +2 x1 +1 x2 ;\n",
-            "soft: 6 ;\n",
+            "soft: 20 ;\n",
             "[5] +1 ~x1 >= 1 ;\n",
             "+1 x1 +1 x2 >= 1 ;\n",
             "+1 x3 = 1 ;\n",
             "[3] +1 ~x2 >= 1 ;\n",
-            "[] +1 x1 +1 x2 >= 2 ;\n",
+            "[6] +1 x1 +1 x2 >= 2 ;\n",
         ),
     );
     let wbo_h = scratch.file("wbo_h.modelo", "v -x1 x2 x3\n");
@@ -1725,4 +1745,79 @@ fn b6_json_models_optimum_and_unsat_are_certified_by_veripb() {
     assert_eq!(out_unsat.status.code(), Some(20), "{unsat_line}\n{unsat_err}");
     assert!(unsat_line.contains("\"proof_checked\":true"), "{unsat_line}");
     assert!(unsat_line.contains("\"core_labels\":[\"palomar\"]"), "{unsat_line}");
+}
+
+#[test]
+fn wbo_soft_topcost_enforces_strict_upper_bound_in_solve_and_check() {
+    let scratch = Scratch::new("wbo_soft_top");
+
+    // Problema base con coste optimo exacto = 10 (en x1=0, x2=1, x3=1; violadas #2 peso 3 y #3 peso 6; base min: 1).
+    let make_wbo = |header: &str| {
+        format!(
+            "min: +2 x1 +1 x2 ;\n\
+             {header}\n\
+             [5] +1 ~x1 >= 1 ;\n\
+             +1 x1 +1 x2 >= 1 ;\n\
+             +1 x3 = 1 ;\n\
+             * @label pref_barata\n\
+             [3] +1 ~x2 >= 1 ;\n\
+             * @label pref_media\n\
+             [6] +1 x1 +1 x2 >= 2 ;\n"
+        )
+    };
+
+    // 1. Sin tope (`soft: ;`) y con tope estricto > 10 (`soft: 11 ;`) -> OPTIMUM con cost = 10 y check ok = true (rc 0).
+    for (name, hdr) in [("no_cap.wbo", "soft: ;"), ("cap_11.wbo", "soft: 11 ;")] {
+        let path = scratch.file(name, &make_wbo(hdr));
+        let model_path = scratch.path(&format!("{name}.modelo"));
+        let out = motor(&["solve", &path, "--no-verify", "--model", &model_path, "--json"]);
+        let (line, err) = text(&out);
+        assert_eq!(out.status.code(), Some(30), "{name}: {line}\n{err}");
+        assert!(line.contains("\"status\":\"OPTIMUM\""), "{name}: {line}");
+        assert!(line.contains("\"cost\":10") && line.contains("\"lower_bound\":10"), "{name}: {line}");
+        assert!(
+            line.contains("\"soft_violated\":[{\"index\":2,\"weight\":3,\"label\":\"pref_barata\"},{\"index\":3,\"weight\":6,\"label\":\"pref_media\"}]"),
+            "{name}: {line}"
+        );
+        let chk = motor(&["check", &path, &model_path, "--json"]);
+        let (chk_out, chk_err) = text(&chk);
+        assert_eq!(chk.status.code(), Some(0), "{name}: {chk_out}\n{chk_err}");
+        assert!(chk_out.contains("\"ok\":true") && chk_out.contains("\"cost\":10"), "{name}: {chk_out}");
+    }
+
+    // 2. Tope igual al optimo (`soft: 10 ;`) y menor al optimo (`soft: 6 ;`):
+    //    `cost >= N` es inadmisible -> `solve` devuelve UNSAT (rc = 20) y `check` rechaza el modelo de coste 10 (rc = 1).
+    let opt_model = scratch.file("opt_cost10.modelo", "v -x1 x2 x3\n");
+    for (name, hdr, cap) in [("cap_10.wbo", "soft: 10 ;", 10), ("cap_6.wbo", "soft: 6 ;", 6)] {
+        let path = scratch.file(name, &make_wbo(hdr));
+        let out = motor(&["solve", &path, "--no-verify", "--core", "--json"]);
+        let (line, err) = text(&out);
+        assert_eq!(out.status.code(), Some(20), "{name}: esperado UNSAT (20): {line}\n{err}");
+        assert!(line.contains("\"status\":\"UNSAT\""), "{name}: {line}");
+        assert!(line.contains("\"core\":null"), "{name}: las duras son SAT, no debe emitir core falso: {line}");
+
+        let chk = motor(&["check", &path, &opt_model, "--json"]);
+        let (chk_out, chk_err) = text(&chk);
+        assert_eq!(chk.status.code(), Some(1), "{name}: check debio rechazar cost=10 >= {cap}: {chk_out}\n{chk_err}");
+        assert!(chk_out.contains("\"ok\":false") && chk_out.contains("\"cost\":10"), "{name}: {chk_out}");
+        assert!(chk_out.contains("\"label\":\"soft_top\""), "{name}: {chk_out}");
+        assert!(chk_out.contains(&format!("\"value\":10,\"op\":\"<\",\"bound\":{cap}")), "{name}: {chk_out}");
+    }
+
+    // 3. `soft: 0 ;` sin coste negativo posible -> UNSAT (rc = 20) y `check` rechaza modelo de coste 0 (rc = 1).
+    let zero_cap = scratch.file("cap_0.wbo", "soft: 0 ;\n+1 x1 >= 1 ;\n[4] +1 x1 >= 1 ;\n");
+    let out_zero = motor(&["solve", &zero_cap, "--no-verify", "--json"]);
+    assert_eq!(out_zero.status.code(), Some(20), "{}", text(&out_zero).0);
+    let m1 = scratch.file("m1.modelo", "v x1\n");
+    let chk_zero = motor(&["check", &zero_cap, &m1, "--json"]);
+    assert_eq!(chk_zero.status.code(), Some(1), "{}", text(&chk_zero).0);
+    assert!(text(&chk_zero).0.contains("\"ok\":false") && text(&chk_zero).0.contains("\"bound\":0"));
+
+    // 4. Corchetes vacios `[]` ya no toman peso de `soft: N ;` -> error de entrada accionable (rc = 1 en solve, rc = 2 en check).
+    let bad_empty = scratch.file("empty_brackets.wbo", "soft: 10 ;\n[] +1 x1 >= 1 ;\n");
+    let bad_s = motor(&["solve", &bad_empty, "--no-verify", "--json"]);
+    assert_eq!(bad_s.status.code(), Some(1), "{}", text(&bad_s).0);
+    assert!(text(&bad_s).0.contains("Sugerencia:"), "{}", text(&bad_s).0);
+    let bad_c = motor(&["check", &bad_empty, &m1, "--json"]);
+    assert_eq!(bad_c.status.code(), Some(2), "{}", text(&bad_c).0);
 }

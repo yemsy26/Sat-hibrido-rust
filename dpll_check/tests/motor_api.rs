@@ -443,14 +443,14 @@ fn wbo_and_wcnf_api_compute_exact_cost_soft_violated_and_hide_aux_vars() {
     assert_eq!(plain.soft_violated, None);
     assert!(plain.to_json().contains("\"soft_violated\":null"));
 
-    // 2. WBO con blandas `[peso]` y `soft:` + etiqueta persistente: variables auxiliares ocultas.
+    // 2. WBO con blandas `[peso]` y tope `soft: 6 ;` (coste optimo 5 < 6) + etiqueta persistente: variables auxiliares ocultas.
     let wbo = Problem::wbo(concat!(
-        "soft: 5 ;\n",
+        "soft: 6 ;\n",
         "+1 x1 +1 x2 >= 1 ;\n",
         "* @label penal_x1\n",
         "[8] +1 ~x1 >= 1 ;\n",
         "* @label penal_x2\n",
-        "[] +1 ~x2 >= 1 ;\n",
+        "[5] +1 ~x2 >= 1 ;\n",
     ))
     .unwrap();
     assert_eq!(wbo.variables(), 2);
@@ -467,6 +467,18 @@ fn wbo_and_wcnf_api_compute_exact_cost_soft_violated_and_hide_aux_vars() {
             label: Some("penal_x2".into()),
         }])
     );
+
+    // Con tope `soft: 5 ;`, el coste minimo (5) alcanza el tope (>= 5) -> UNSAT (rc = 20).
+    let wbo_unsat = Problem::wbo(concat!(
+        "soft: 5 ;\n",
+        "+1 x1 +1 x2 >= 1 ;\n",
+        "[8] +1 ~x1 >= 1 ;\n",
+        "[5] +1 ~x2 >= 1 ;\n",
+    ))
+    .unwrap();
+    let sol_unsat = solve(&wbo_unsat, &unchecked()).unwrap();
+    assert_eq!(sol_unsat.status, Status::Unsat);
+    assert_eq!(sol_unsat.exit_code(), 20);
 
     // 3. WCNF MaxSAT 2022 con clausula vacia blanda y tautologia blanda.
     let wcnf = Problem::wcnf(concat!(

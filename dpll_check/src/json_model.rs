@@ -2531,6 +2531,7 @@ pub fn compile_json_model(model: JsonModel) -> Result<CompiledJsonModel, String>
         hard: builder.hard,
         soft: builder.soft,
         has_soft,
+        soft_top: None,
         warnings: std::mem::take(&mut warnings),
     };
 

@@ -858,6 +858,22 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
         } else {
             (base_cost, None)
         };
+        if let Some(top) = wbo.soft_top {
+            let total_cost = cost.unwrap_or(0);
+            let top_i128 = i128::from(top);
+            if total_cost >= top_i128 {
+                violated_total += 1;
+                if violated.len() < CHECK_MAX_VIOLATED {
+                    violated.push(CheckViolation {
+                        index: wbo.hard.len() + 1,
+                        label: Some("soft_top".to_owned()),
+                        value: total_cost,
+                        op: "<",
+                        bound: top_i128,
+                    });
+                }
+            }
+        }
         Ok(CheckReport {
             ok: violated_total == 0,
             cost,
