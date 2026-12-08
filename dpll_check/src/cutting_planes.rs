@@ -8,7 +8,7 @@
 
 use crate::opb::{self, Problem};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -2334,8 +2334,11 @@ fn certify_dual_multipliers(
         return None;
     }
 
-    // Elegir escala inicial segura que evite desbordamiento de `i128`, reduciendo si hiciera falta.
-    let mut denom: u128 = 1 << 20;
+    // Elegir escala inicial adaptativa a `max_lambda` para conservar ~9 dígitos significativos
+    // tanto con multiplicadores muy pequeños (mochilas con pesos grandes) como grandes,
+    // reduciendo progresivamente sólo si se produce desbordamiento en `i128`.
+    let target_scale = (1.0e9_f64 / max_lambda).clamp(1.0, (1_u64 << 40) as f64);
+    let mut denom: u128 = 1_u128 << (target_scale.log2().floor().clamp(0.0, 40.0) as u32);
     while denom >= 1 {
         if let Some(cert) = try_scale_dual_certificate(
             solver, orig_cids, obj_coeff, obj_const, is_fixed, fixed_val, lambdas, denom,
@@ -2585,7 +2588,7 @@ impl DualLpData {
 /// Simplex Dual acotado (`0 <= x_j <= 1`, `s_i >= 0`) para obtener multiplicadores duales
 /// óptimos o casi óptimos en instancias pequeñas/medianas (`m * (n + m) <= 350_000`).
 /// Siempre arranca dual-factible sin Fase 1 y mejora monótonamente la cota dual.
-fn solve_dual_simplex_multipliers(lp: &DualLpData, stop: Option<&AtomicBool>) -> Option<(Vec<f64>, Vec<f64>)> {
+fn solve_dual_simplex_multipliers(lp: &DualLpData, stop: Option<&AtomicBool>) -> Option<(Vec<f64>, Vec<f64>, bool)> {
     const MAX_TABLEAU_CELLS: usize = 350_000;
     const MAX_PIVOTS: usize = 1500;
     const MAX_FLOPS: usize = 30_000_000;
@@ -2630,6 +2633,7 @@ fn solve_dual_simplex_multipliers(lp: &DualLpData, stop: Option<&AtomicBool>) ->
     let mut flops: usize = 0;
     let mut degen_streak: usize = 0;
     let mut best_rc_slacks: Option<Vec<f64>> = None;
+    let mut lp_optimal = false;
 
     for pivot in 0..MAX_PIVOTS {
         if (pivot & 15 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire))) || flops >= MAX_FLOPS {
@@ -2670,6 +2674,7 @@ fn solve_dual_simplex_multipliers(lp: &DualLpData, stop: Option<&AtomicBool>) ->
         }
         let Some(r) = leave_row else {
             // Óptimo LP alcanzado.
+            lp_optimal = true;
             break;
         };
 
@@ -2804,179 +2809,1110 @@ fn solve_dual_simplex_multipliers(lp: &DualLpData, stop: Option<&AtomicBool>) ->
         })
         .collect();
     if final_lambdas.iter().any(|&v| v > 0.0) {
-        Some((final_lambdas, primal_x))
+        Some((final_lambdas, primal_x, lp_optimal))
     } else {
-        best_rc_slacks.map(|lams| (lams, primal_x))
+        best_rc_slacks.map(|lams| (lams, primal_x, lp_optimal))
     }
 }
 
-/// Ascenso subgradiente lagrangiano disperso con deflexión CFM (Camerini-Fratta-Maffioli) y
-/// promedio primal tipo Volume Algorithm (`x_bar`) para instancias grandes o como complemento
-/// al Simplex Dual. Escala en `O(nnz)` por iteración y respeta `stop`.
-fn solve_lagrangian_subgradient(
-    lp: &DualLpData,
-    obj_const_fixed: f64,
-    upper_bound: Option<i128>,
-    stop: Option<&AtomicBool>,
-) -> Option<(Vec<f64>, Vec<f64>)> {
-    const MAX_ITERS: usize = 350;
-    const MAX_WORK: usize = 40_000_000;
+const MAX_DUAL_CUTS: usize = 1600;
 
-    let (n, m) = (lp.n_free, lp.m);
-    let nnz: usize = lp.rows.iter().map(Vec::len).sum();
-    if nnz == 0 || m < 2 {
-        return None;
-    }
+/// Optimizador dual persistente en formato CSR plano basado en PDHG/PDLP (equilibrado Ruiz,
+/// reinicios conjuntos ergódicos, adaptación de peso primal y pulido exacto por ascenso de
+/// coordenadas 1D), más separación de planos de corte globalmente válidos (cubiertas elevadas
+/// de mochila, cortes de división 1-fila y cortes Chvátal-Gomory 0-1/2 para cobertura).
+///
+/// Garantía de exactitud: las iteraciones en `f64` sólo proponen multiplicadores `lam >= 0` y
+/// estimaciones primales `x*`; toda cota `lower_bound` emitida se certifica exclusivamente en
+/// aritmética entera exacta `i128` (`certify_dual_multipliers`) sobre restricciones globalmente
+/// válidas de `solver.constraints`, por lo que nunca supera el óptimo entero real.
+struct DualRefiner {
+    vars: usize,
+    n_free: usize,
+    var_to_col: Vec<usize>,
+    obj_coeff: Vec<i128>,
+    obj_const: i128,
+    fixed_obj_const: f64,
+    is_fixed: Vec<bool>,
+    fixed_val: Vec<bool>,
+    /// `cid` en `solver.constraints` correspondiente a cada fila `0..m`.
+    cids: Vec<usize>,
+    orig_rows: usize,
+    /// Representación CSR plana de las restricciones en espacio original y equilibrado Ruiz.
+    row_ptr: Vec<usize>,
+    col_idx: Vec<u32>,
+    raw_vals: Vec<f64>,
+    raw_rhs: Vec<f64>,
+    scaled_vals: Vec<f64>,
+    scaled_rhs: Vec<f64>,
+    raw_c: Vec<f64>,
+    sc: Vec<f64>,
+    dr: Vec<f64>,
+    dc: Vec<f64>,
+    ub: Vec<f64>,
+    norm_a: f64,
+    omega: f64,
+    /// Estado persistente de PDLP entre rebanadas de refinamiento.
+    x: Vec<f64>,
+    y: Vec<f64>,
+    x_avg: Vec<f64>,
+    y_avg: Vec<f64>,
+    x_rst: Vec<f64>,
+    y_rst: Vec<f64>,
+    k_avg: usize,
+    total_iters: usize,
+    /// Mejor vector dual en espacio original y mejor estimación primal.
+    best_lam: Vec<f64>,
+    best_dual_f64: f64,
+    best_primal_x: Vec<f64>,
+    best_lb: i128,
+    /// Buffers reutilizables para evitar asignaciones por iteración.
+    aty_buf: Vec<f64>,
+    x_bar_buf: Vec<f64>,
+    rc_buf: Vec<f64>,
+    bps_buf: Vec<(f64, f64)>,
+    /// Estado de separación progresiva de planos de corte globalmente válidos.
+    seen_cuts: HashSet<u64>,
+    cuts_added: usize,
+    slices_run: usize,
+    stalled_slices: usize,
+    cuts_exhausted: bool,
+}
 
-    let mut lam = vec![0.0_f64; m];
-    let mut rc = vec![0.0_f64; n];
-    let mut grad = vec![0.0_f64; m];
-    let mut dir = vec![0.0_f64; m];
-    let mut x = vec![0.0_f64; n];
-    let mut x_bar = vec![0.5_f64; n];
-    let mut x_bar_init = false;
-
-    // Arranque voraz por coordenadas para restricciones de cobertura (A >= 0, b > 0, c >= 0).
-    let mut greedy_rc = lp.c.clone();
-    for i in 0..m {
-        if lp.rhs[i] > 0.0 && lp.rows[i].iter().all(|&(_, a)| a > 0.0) {
-            let mut min_ratio = f64::INFINITY;
-            for &(col, a) in &lp.rows[i] {
-                if greedy_rc[col] <= 0.0 {
-                    min_ratio = 0.0;
-                    break;
-                }
-                min_ratio = min_ratio.min(greedy_rc[col] / a);
+impl DualRefiner {
+    fn new(
+        solver: &CpSolver,
+        orig_cids: &[usize],
+        obj_coeff: Vec<i128>,
+        obj_const: i128,
+        fixed_obj_const: i128,
+        is_fixed: Vec<bool>,
+        fixed_val: Vec<bool>,
+        initial_lb: i128,
+    ) -> Option<Self> {
+        let vars = solver.vars;
+        let mut var_to_col = vec![usize::MAX; vars];
+        let mut raw_c = Vec::new();
+        for v in 0..vars {
+            if !is_fixed[v] {
+                var_to_col[v] = raw_c.len();
+                raw_c.push(obj_coeff[v] as f64);
             }
-            if min_ratio.is_finite() && min_ratio > 0.0 {
-                lam[i] = min_ratio;
-                for &(col, a) in &lp.rows[i] {
-                    greedy_rc[col] -= min_ratio * a;
+        }
+        let n_free = raw_c.len();
+        let m = orig_cids.len();
+        if n_free == 0 || m < 2 {
+            return None;
+        }
+
+        let est_nnz: usize = orig_cids.iter().map(|&cid| solver.constraints[cid].terms.len()).sum();
+        let mut row_ptr = Vec::with_capacity(m + 1);
+        let mut col_idx = Vec::with_capacity(est_nnz);
+        let mut raw_vals = Vec::with_capacity(est_nnz);
+        let mut raw_rhs = Vec::with_capacity(m);
+        row_ptr.push(0);
+
+        for &cid in orig_cids {
+            let con = &solver.constraints[cid];
+            let mut b = con.degree as f64;
+            for &(w, lit) in &con.terms {
+                let wf = w as f64;
+                let v = (lit >> 1) as usize;
+                let pos = lit & 1 == 0;
+                if is_fixed[v] {
+                    if fixed_val[v] == pos {
+                        b -= wf;
+                    }
+                } else {
+                    let col = var_to_col[v];
+                    let a_val = if pos {
+                        wf
+                    } else {
+                        b -= wf;
+                        -wf
+                    };
+                    col_idx.push(col as u32);
+                    raw_vals.push(a_val);
+                }
+            }
+            raw_rhs.push(b);
+            row_ptr.push(col_idx.len());
+        }
+        if col_idx.is_empty() {
+            return None;
+        }
+
+        // Equilibrado diagonal Ruiz (5 pasadas) sobre la matriz CSR.
+        let mut dr = vec![1.0_f64; m];
+        let mut dc = vec![1.0_f64; n_free];
+        let mut cmax = vec![0.0_f64; n_free];
+        for _ in 0..5 {
+            cmax.fill(0.0);
+            for i in 0..m {
+                let start = row_ptr[i];
+                let end = row_ptr[i + 1];
+                let dri = dr[i];
+                let mut rmax = 0.0_f64;
+                for p in start..end {
+                    let col = col_idx[p] as usize;
+                    let v = (dri * raw_vals[p] * dc[col]).abs();
+                    if v > rmax {
+                        rmax = v;
+                    }
+                    if v > cmax[col] {
+                        cmax[col] = v;
+                    }
+                }
+                if rmax > 1e-12 {
+                    dr[i] /= rmax.sqrt();
+                }
+            }
+            for j in 0..n_free {
+                if cmax[j] > 1e-12 {
+                    dc[j] /= cmax[j].sqrt();
                 }
             }
         }
+
+        let nnz = col_idx.len();
+        let mut scaled_vals = vec![0.0_f64; nnz];
+        let mut scaled_rhs = vec![0.0_f64; m];
+        for i in 0..m {
+            let dri = dr[i];
+            scaled_rhs[i] = raw_rhs[i] * dri;
+            for p in row_ptr[i]..row_ptr[i + 1] {
+                let col = col_idx[p] as usize;
+                scaled_vals[p] = dri * raw_vals[p] * dc[col];
+            }
+        }
+        let sc: Vec<f64> = (0..n_free).map(|j| raw_c[j] * dc[j]).collect();
+        let ub: Vec<f64> = (0..n_free).map(|j| 1.0 / dc[j]).collect();
+
+        let mut refiner = Self {
+            vars,
+            n_free,
+            var_to_col,
+            obj_coeff,
+            obj_const,
+            fixed_obj_const: fixed_obj_const as f64,
+            is_fixed,
+            fixed_val,
+            cids: orig_cids.to_vec(),
+            orig_rows: m,
+            row_ptr,
+            col_idx,
+            raw_vals,
+            raw_rhs,
+            scaled_vals,
+            scaled_rhs,
+            raw_c,
+            sc,
+            dr,
+            dc,
+            ub,
+            norm_a: 1.0,
+            omega: 1.0,
+            x: vec![0.0; n_free],
+            y: vec![0.0; m],
+            x_avg: vec![0.0; n_free],
+            y_avg: vec![0.0; m],
+            x_rst: vec![0.0; n_free],
+            y_rst: vec![0.0; m],
+            k_avg: 0,
+            total_iters: 0,
+            best_lam: vec![0.0; m],
+            best_dual_f64: f64::NEG_INFINITY,
+            best_primal_x: vec![0.5; n_free],
+            best_lb: initial_lb,
+            aty_buf: vec![0.0; n_free],
+            x_bar_buf: vec![0.0; n_free],
+            rc_buf: vec![0.0; n_free],
+            bps_buf: Vec::with_capacity(64),
+            seen_cuts: HashSet::new(),
+            cuts_added: 0,
+            slices_run: 0,
+            stalled_slices: 0,
+            cuts_exhausted: false,
+        };
+        refiner.estimate_spectral_norm(12);
+        let c_norm = refiner.sc.iter().map(|v| v * v).sum::<f64>().sqrt() + 1e-9;
+        let b_norm = refiner.scaled_rhs.iter().map(|v| v * v).sum::<f64>().sqrt() + 1e-9;
+        refiner.omega = (c_norm / b_norm).clamp(1e-3, 1e3);
+        Some(refiner)
     }
 
-    let mut best_val = f64::NEG_INFINITY;
-    let mut best_lam = lam.clone();
-    let mut theta = 1.6_f64;
-    let mut no_improve = 0usize;
-    let mut work = 0usize;
-    let ub_f = upper_bound.map(|u| u as f64);
-
-    for iter in 0..MAX_ITERS {
-        if (iter & 15 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire))) || work >= MAX_WORK {
-            break;
+    fn estimate_spectral_norm(&mut self, power_iters: usize) {
+        let n = self.n_free;
+        let m = self.cids.len();
+        let inv_sqrt_n = 1.0 / (n as f64).sqrt();
+        let mut v = vec![inv_sqrt_n; n];
+        let mut av = vec![0.0_f64; m];
+        let mut atv = vec![0.0_f64; n];
+        let mut norm = 1.0_f64;
+        for _ in 0..power_iters {
+            for i in 0..m {
+                let mut sum = 0.0_f64;
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    sum += self.scaled_vals[p] * v[self.col_idx[p] as usize];
+                }
+                av[i] = sum;
+            }
+            atv.fill(0.0);
+            for i in 0..m {
+                let avi = av[i];
+                if avi != 0.0 {
+                    for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                        atv[self.col_idx[p] as usize] += self.scaled_vals[p] * avi;
+                    }
+                }
+            }
+            let nrm = atv.iter().map(|z| z * z).sum::<f64>().sqrt();
+            if !nrm.is_finite() || nrm <= 1e-12 {
+                break;
+            }
+            norm = nrm.sqrt();
+            let inv = 1.0 / nrm;
+            for j in 0..n {
+                v[j] = atv[j] * inv;
+            }
         }
-        rc.copy_from_slice(&lp.c);
-        let mut dual_val = obj_const_fixed;
+        self.norm_a = norm.max(1e-6);
+    }
+
+    fn eval_lagrangian_raw(&mut self, lam: &[f64]) -> f64 {
+        let n = self.n_free;
+        let m = self.cids.len();
+        self.rc_buf.copy_from_slice(&self.raw_c);
+        let mut val = self.fixed_obj_const;
         for i in 0..m {
             let li = lam[i];
             if li > 0.0 {
-                dual_val += li * lp.rhs[i];
-                for &(col, a) in &lp.rows[i] {
-                    rc[col] -= li * a;
+                val += li * self.raw_rhs[i];
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    self.rc_buf[self.col_idx[p] as usize] -= li * self.raw_vals[p];
                 }
             }
         }
         for j in 0..n {
-            if rc[j] < 0.0 {
-                x[j] = 1.0;
-                dual_val += rc[j];
-            } else {
-                x[j] = 0.0;
+            if self.rc_buf[j] < 0.0 {
+                val += self.rc_buf[j];
             }
         }
-        let improved = dual_val.is_finite() && dual_val > best_val + 1e-9;
-        if improved {
-            best_val = dual_val;
-            best_lam.copy_from_slice(&lam);
-            no_improve = 0;
-        } else {
-            no_improve += 1;
-            if no_improve >= 18 {
-                theta *= 0.55;
-                no_improve = 0;
-                if theta < 1e-4 {
-                    break;
+        val
+    }
+
+    /// Pulido exacto por ascenso de coordenadas 1D: maximiza exactamente `L(lam)` respecto a cada
+    /// fila `i` de ancho manejable manteniendo el resto fijo (`L` es monótonamente no decreciente).
+    fn coord_ascent_polish(&mut self, lam: &mut [f64], stop: Option<&AtomicBool>) {
+        let m = self.cids.len();
+        self.rc_buf.copy_from_slice(&self.raw_c);
+        for i in 0..m {
+            let li = lam[i];
+            if li > 0.0 {
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    self.rc_buf[self.col_idx[p] as usize] -= li * self.raw_vals[p];
+                }
+            }
+        }
+        for i in 0..m {
+            if (i & 1023 == 0) && stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            let width = end - start;
+            if width == 0 || width > 512 {
+                continue;
+            }
+            let old_l = lam[i];
+            let mut slope = self.raw_rhs[i];
+            self.bps_buf.clear();
+            for p in start..end {
+                let col = self.col_idx[p] as usize;
+                let a = self.raw_vals[p];
+                let rj = self.rc_buf[col] + old_l * a;
+                if a > 0.0 {
+                    if rj <= 0.0 {
+                        slope -= a;
+                    } else {
+                        self.bps_buf.push((rj / a, a));
+                    }
+                } else if a < 0.0 {
+                    if rj < 0.0 {
+                        slope -= a;
+                        self.bps_buf.push((rj / a, -a));
+                    }
+                }
+            }
+            let new_l = if slope <= 0.0 {
+                0.0
+            } else {
+                self.bps_buf.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut chosen = 0.0_f64;
+                for &(tau, delta) in &self.bps_buf {
+                    slope -= delta;
+                    chosen = tau;
+                    if slope <= 0.0 {
+                        break;
+                    }
+                }
+                if chosen.is_finite() && chosen > 0.0 { chosen } else { 0.0 }
+            };
+            let dl = new_l - old_l;
+            if dl.abs() > 1e-15 {
+                lam[i] = new_l;
+                for p in start..end {
+                    let col = self.col_idx[p] as usize;
+                    self.rc_buf[col] -= dl * self.raw_vals[p];
+                }
+            }
+        }
+    }
+
+    fn map_primal_full(&self) -> Vec<f64> {
+        let mut full = vec![0.0_f64; self.vars];
+        for v in 0..self.vars {
+            if self.is_fixed[v] {
+                full[v] = if self.fixed_val[v] { 1.0 } else { 0.0 };
+            } else {
+                let col = self.var_to_col[v];
+                full[v] = self.best_primal_x.get(col).copied().unwrap_or(0.5).clamp(0.0, 1.0);
+            }
+        }
+        full
+    }
+
+    /// Ejecuta hasta `max_iters` (y `max_work` accesos `nnz`) de PDHG/PDLP con reinicio conjunto
+    /// cada 80 iteraciones, pulido exacto por coordenadas y certificación entera exacta en `i128`.
+    /// Devuelve `(Option<DualCertificate>, f64_progressed)`.
+    fn run_pdlp_slice(
+        &mut self,
+        solver: &CpSolver,
+        max_iters: usize,
+        max_work: usize,
+        force_polish: bool,
+        stop: Option<&AtomicBool>,
+    ) -> (Option<DualCertificate>, bool) {
+        let n = self.n_free;
+        let m = self.cids.len();
+        let nnz = self.col_idx.len();
+        if nnz == 0 || m < 2 {
+            return (None, false);
+        }
+        let prev_best_f64 = self.best_dual_f64;
+        let step = 0.92 / self.norm_a;
+        let mut work = 0usize;
+        let mut cand_lam = vec![0.0_f64; m];
+        let mut has_cand = false;
+        let mut improved_f64 = false;
+
+        for step_idx in 0..max_iters {
+            if (step_idx & 15 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire)))
+                || (step_idx >= 16 && work >= max_work)
+            {
+                break;
+            }
+            let tau = step / self.omega;
+            let sigma = step * self.omega;
+
+            self.aty_buf.fill(0.0);
+            for i in 0..m {
+                let yi = self.y[i];
+                if yi > 0.0 {
+                    for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                        self.aty_buf[self.col_idx[p] as usize] += self.scaled_vals[p] * yi;
+                    }
+                }
+            }
+            for j in 0..n {
+                let x_old = self.x[j];
+                let xn = (x_old - tau * (self.sc[j] - self.aty_buf[j])).clamp(0.0, self.ub[j]);
+                self.x[j] = xn;
+                self.x_bar_buf[j] = 2.0 * xn - x_old;
+            }
+            for i in 0..m {
+                let mut ax = 0.0_f64;
+                for p in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    ax += self.scaled_vals[p] * self.x_bar_buf[self.col_idx[p] as usize];
+                }
+                let yn = self.y[i] + sigma * (self.scaled_rhs[i] - ax);
+                self.y[i] = if yn.is_finite() && yn > 0.0 { yn } else { 0.0 };
+            }
+
+            self.k_avg += 1;
+            self.total_iters += 1;
+            let inv_k = 1.0 / (self.k_avg as f64);
+            for j in 0..n {
+                self.x_avg[j] += inv_k * (self.x[j] - self.x_avg[j]);
+            }
+            for i in 0..m {
+                self.y_avg[i] += inv_k * (self.y[i] - self.y_avg[i]);
+            }
+            work += 2 * nnz + n + m;
+
+            // Reinicio conjunto ergódico + adaptación de peso primal `omega` (PDLP).
+            if self.k_avg >= 80 {
+                let mut dx2 = 0.0_f64;
+                for j in 0..n {
+                    let d = self.x_avg[j] - self.x_rst[j];
+                    dx2 += d * d;
+                }
+                let mut dy2 = 0.0_f64;
+                for i in 0..m {
+                    let d = self.y_avg[i] - self.y_rst[i];
+                    dy2 += d * d;
+                }
+                let dx = dx2.sqrt();
+                let dy = dy2.sqrt();
+                if dx > 1e-12 && dy > 1e-12 {
+                    let next_omega = (0.5 * (dy / dx).ln() + 0.5 * self.omega.ln()).exp();
+                    if next_omega.is_finite() {
+                        self.omega = next_omega.clamp(1e-4, 1e4);
+                    }
+                }
+                self.x.copy_from_slice(&self.x_avg);
+                self.y.copy_from_slice(&self.y_avg);
+                self.x_rst.copy_from_slice(&self.x_avg);
+                self.y_rst.copy_from_slice(&self.y_avg);
+                self.k_avg = 0;
+                self.x_avg.fill(0.0);
+                self.y_avg.fill(0.0);
+
+                for i in 0..m {
+                    cand_lam[i] = self.y[i] * self.dr[i];
+                }
+                has_cand = true;
+                let val = self.eval_lagrangian_raw(&cand_lam);
+                if val.is_finite() && val > self.best_dual_f64 + 1e-6 {
+                    self.best_dual_f64 = val;
+                    self.best_lam.copy_from_slice(&cand_lam);
+                    for j in 0..n {
+                        self.best_primal_x[j] = (self.x[j] * self.dc[j]).clamp(0.0, 1.0);
+                    }
+                    improved_f64 = true;
+                } else {
+                    // Actualizar estimación primal fraccional aunque `val` oscile levemente.
+                    for j in 0..n {
+                        self.best_primal_x[j] = (self.x[j] * self.dc[j]).clamp(0.0, 1.0);
+                    }
                 }
             }
         }
 
-        // Promedio primal tipo Volume Algorithm tras el arranque inicial.
-        if !x_bar_init {
-            if iter >= 8 || improved {
-                x_bar.copy_from_slice(&x);
-                x_bar_init = true;
+        // Evaluar iterado/promedio final si no coincidió con múltiplo de 80.
+        if self.k_avg > 0 {
+            for i in 0..m {
+                cand_lam[i] = self.y_avg[i] * self.dr[i];
             }
-        } else {
-            let base_alpha = (2.0 / (iter as f64 + 6.0)).clamp(0.015, 0.22);
-            let alpha = if improved { (base_alpha * 1.6).min(0.30) } else { base_alpha * 0.5 };
-            let keep = 1.0 - alpha;
-            for j in 0..n {
-                x_bar[j] = keep * x_bar[j] + alpha * x[j];
+            has_cand = true;
+            let val = self.eval_lagrangian_raw(&cand_lam);
+            if val.is_finite() && val > self.best_dual_f64 + 1e-6 {
+                self.best_dual_f64 = val;
+                self.best_lam.copy_from_slice(&cand_lam);
+                for j in 0..n {
+                    self.best_primal_x[j] = (self.x_avg[j] * self.dc[j]).clamp(0.0, 1.0);
+                }
+                improved_f64 = true;
             }
         }
 
-        let mut g_norm2 = 0.0_f64;
-        let mut dot_gd = 0.0_f64;
-        let mut d_norm2 = 0.0_f64;
-        for i in 0..m {
-            let mut lhs = 0.0_f64;
-            for &(col, a) in &lp.rows[i] {
-                lhs += a * x[col];
+        // Pulido exacto por ascenso de coordenadas 1D sobre `best_lam` y, tras cortes nuevos o sin
+        // mejora bruta, sobre el último promedio ergódico `cand_lam` (ya repartido sobre los cortes).
+        let run_polish = improved_f64 || force_polish || self.slices_run <= 2 || self.stalled_slices <= 1;
+        if run_polish && !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            let mut polished = self.best_lam.clone();
+            self.coord_ascent_polish(&mut polished, stop);
+            let pol_val = self.eval_lagrangian_raw(&polished);
+            if pol_val.is_finite() && pol_val > self.best_dual_f64 + 1e-9 {
+                self.best_dual_f64 = pol_val;
+                self.best_lam = polished;
+                improved_f64 = true;
             }
-            let g = lp.rhs[i] - lhs;
-            grad[i] = g;
-            if g > 0.0 || lam[i] > 0.0 {
-                g_norm2 += g * g;
-                dot_gd += g * dir[i];
-                d_norm2 += dir[i] * dir[i];
+            if has_cand
+                && (force_polish || !improved_f64)
+                && !stop.is_some_and(|s| s.load(Ordering::Acquire))
+            {
+                let mut pol_cand = cand_lam;
+                self.coord_ascent_polish(&mut pol_cand, stop);
+                let cand_val = self.eval_lagrangian_raw(&pol_cand);
+                if cand_val.is_finite() && cand_val > self.best_dual_f64 + 1e-9 {
+                    self.best_dual_f64 = cand_val;
+                    self.best_lam = pol_cand;
+                    improved_f64 = true;
+                }
             }
-        }
-        work += 2 * nnz + n + m;
-        if g_norm2 <= 1e-12 {
-            break;
         }
 
-        // Deflexión CFM (Camerini-Fratta-Maffioli) cuando el subgradiente oscila contra la dirección previa.
-        let beta = if iter > 0 && dot_gd < 0.0 && d_norm2 > 1e-12 {
-            (-1.5 * dot_gd / d_norm2).min(2.0)
-        } else {
-            0.0
+        let f64_progressed = self.best_dual_f64.is_finite()
+            && (!prev_best_f64.is_finite() || self.best_dual_f64 > prev_best_f64 + 0.05);
+
+        if self.slices_run > 0 {
+            if !improved_f64 || !self.best_dual_f64.is_finite() {
+                return (None, f64_progressed);
+            }
+            // Evitar el coste de certificar en `i128` si la cota flotante ni siquiera puede mejorar `best_lb`.
+            let optimistic_ceil = (self.best_dual_f64 - 1e-6).ceil() as i128;
+            if optimistic_ceil <= self.best_lb {
+                return (None, f64_progressed);
+            }
+        }
+        let Some(mut cert) = certify_dual_multipliers(
+            solver,
+            &self.cids,
+            &self.obj_coeff,
+            self.obj_const,
+            &self.is_fixed,
+            &self.fixed_val,
+            &self.best_lam,
+        ) else {
+            return (None, f64_progressed);
         };
-        let mut eff_norm2 = 0.0_f64;
-        for i in 0..m {
-            let di = grad[i] + beta * dir[i];
-            dir[i] = di;
-            if di > 0.0 || lam[i] > 0.0 {
-                eff_norm2 += di * di;
-            }
-        }
-        if eff_norm2 <= 1e-12 {
-            break;
-        }
-
-        let target = match ub_f {
-            Some(ub) if ub > dual_val => ub,
-            _ => best_val.max(dual_val) + (best_val.abs().max(dual_val.abs()) * 0.08).max(1.0),
-        };
-        let step = theta * (target - dual_val).max(1e-6) / eff_norm2;
-        if !step.is_finite() || step <= 0.0 {
-            break;
-        }
-        for i in 0..m {
-            let next = lam[i] + step * dir[i];
-            lam[i] = if next.is_finite() && next > 0.0 { next } else { 0.0 };
+        cert.primal_lp = Some(self.map_primal_full());
+        if cert.lower_bound > self.best_lb {
+            self.best_lb = cert.lower_bound;
+            (Some(cert), true)
+        } else if self.slices_run == 0 {
+            (Some(cert), f64_progressed)
+        } else {
+            (None, f64_progressed)
         }
     }
 
-    let unscaled: Vec<f64> = best_lam
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| if v.is_finite() && v > 0.0 { v / lp.row_scales[i] } else { 0.0 })
-        .collect();
-    unscaled.iter().any(|&v| v > 0.0).then_some((unscaled, x_bar))
+    /// Añade al sistema CSR las nuevas restricciones de corte globalmente válidas ya cargadas en
+    /// `solver`, conservando intacto el equilibrado Ruiz y el estado caliente `(x, y)` de las filas
+    /// existentes para que PDLP continúe sin perturbar la convergencia previa.
+    fn append_cut_rows(&mut self, solver: &CpSolver, new_cids: &[usize]) {
+        if new_cids.is_empty() {
+            return;
+        }
+        for &cid in new_cids {
+            let con = &solver.constraints[cid];
+            let mut b = con.degree as f64;
+            let start = self.col_idx.len();
+            let mut rmax = 0.0_f64;
+            for &(w, lit) in &con.terms {
+                let wf = w as f64;
+                let v = (lit >> 1) as usize;
+                let pos = lit & 1 == 0;
+                if self.is_fixed[v] {
+                    if self.fixed_val[v] == pos {
+                        b -= wf;
+                    }
+                } else {
+                    let col = self.var_to_col[v];
+                    let a_val = if pos {
+                        wf
+                    } else {
+                        b -= wf;
+                        -wf
+                    };
+                    let scaled_col = (a_val * self.dc[col]).abs();
+                    if scaled_col > rmax {
+                        rmax = scaled_col;
+                    }
+                    self.col_idx.push(col as u32);
+                    self.raw_vals.push(a_val);
+                }
+            }
+            let end = self.col_idx.len();
+            if end == start {
+                continue;
+            }
+            let dri = if rmax > 1e-12 { 1.0 / rmax } else { 1.0 };
+            for p in start..end {
+                let col = self.col_idx[p] as usize;
+                self.scaled_vals.push(dri * self.raw_vals[p] * self.dc[col]);
+            }
+            self.raw_rhs.push(b);
+            self.scaled_rhs.push(b * dri);
+            self.dr.push(dri);
+            self.row_ptr.push(end);
+            self.cids.push(cid);
+            self.y.push(0.0);
+            self.y_avg.push(0.0);
+            self.y_rst.push(0.0);
+            self.best_lam.push(0.0);
+        }
+        self.estimate_spectral_norm(6);
+    }
+
+    fn cut_hash(terms: &[(u128, u32)], deg: u128) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (deg as u64);
+        for &(w, lit) in terms {
+            h ^= (w as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(lit);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Separa cortes globalmente válidos a partir de las restricciones originales y la estimación
+    /// primal fraccional `best_primal_x`:
+    /// 1. Cubiertas elevadas de mochila (`weaken` + `Div(M)`): exactas y certificables en 1 paso `pol`.
+    /// 2. Cortes de división directa 1-fila (`Div(d)` + `Sat`) en restricciones ponderadas.
+    /// 3. Cortes Chvátal-Gomory 0-1/2 (`sum_{i in S} r_i`, `Div(2)`) por cancelación voraz de paridad
+    ///    en restricciones de cobertura unitarias.
+    ///
+    /// Devuelve `(nuevos_cids, contradiccion_nivel_0)`.
+    fn separate_and_add_cuts<W: Write>(
+        &mut self,
+        solver: &mut CpSolver,
+        mut proof: Option<&mut OpbProofWriter<W>>,
+        max_new: usize,
+        stop: Option<&AtomicBool>,
+    ) -> (Vec<usize>, bool) {
+        if self.cuts_added >= MAX_DUAL_CUTS || max_new == 0 {
+            return (Vec::new(), false);
+        }
+        let budget = max_new.min(MAX_DUAL_CUTS - self.cuts_added);
+        let x_full = self.map_primal_full();
+        let lit_val = |lit: u32| -> f64 {
+            let xv = x_full[(lit >> 1) as usize];
+            if lit & 1 == 0 { xv } else { 1.0 - xv }
+        };
+
+        struct CutCandidate {
+            viol: f64,
+            terms: Vec<(u128, u32)>,
+            deg: u128,
+            ops: Vec<PolOp>,
+            big_nums: Vec<u128>,
+        }
+
+        let trace = proof.is_some();
+        let mut candidates: Vec<CutCandidate> = Vec::new();
+        let push_mul = |ops: &mut Vec<PolOp>, big: &mut Vec<u128>, m: u128| {
+            if let Ok(v) = u64::try_from(m) {
+                ops.push(PolOp::Mul(v));
+            } else {
+                let idx = big.len() as u32;
+                big.push(m);
+                ops.push(PolOp::MulBig(idx));
+            }
+        };
+        let push_div = |ops: &mut Vec<PolOp>, big: &mut Vec<u128>, d: u128| {
+            if let Ok(v) = u64::try_from(d) {
+                ops.push(PolOp::Div(v));
+            } else {
+                let idx = big.len() as u32;
+                big.push(d);
+                ops.push(PolOp::DivBig(idx));
+            }
+        };
+
+        // 1. Cubiertas elevadas (y división 1-fila) sobre restricciones originales ponderadas.
+        let mut unit_cover_rows: Vec<(f64, usize)> = Vec::new();
+        let mut var_to_unit_rows: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut unit_row_slack: HashMap<usize, f64> = HashMap::new();
+
+        for row_idx in 0..self.orig_rows {
+            if (row_idx & 255 == 0) && stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
+            let cid = self.cids[row_idx];
+            let con = &solver.constraints[cid];
+            if con.deleted || con.terms.len() < 3 || con.terms.len() > 256 {
+                continue;
+            }
+            // Detectar filas de cobertura unitaria (`+1 x_j >= 1`) para cortes 0-1/2.
+            if con.degree == 1 && con.terms.iter().all(|&(w, lit)| w == 1 && lit & 1 == 0) {
+                let lhs: f64 = con.terms.iter().map(|&(_, lit)| x_full[(lit >> 1) as usize]).sum();
+                let sl = (lhs - 1.0).max(0.0);
+                if sl < 0.22 {
+                    unit_cover_rows.push((sl, cid));
+                    unit_row_slack.insert(cid, sl);
+                    for &(_, lit) in &con.terms {
+                        if x_full[(lit >> 1) as usize] > 0.05 {
+                            var_to_unit_rows.entry(lit).or_default().push(cid);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Sólo restricciones con pesos variados (`max_w > 1`) y grado > 1 admiten cubiertas no triviales.
+            let max_w = con.terms[0].0;
+            if max_w <= 1 || con.degree <= 1 {
+                continue;
+            }
+            let mut sum_w: u128 = 0;
+            let mut sum_overflow = false;
+            for &(w, _) in &con.terms {
+                match sum_w.checked_add(w) {
+                    Some(s) => sum_w = s,
+                    None => {
+                        sum_overflow = true;
+                        break;
+                    }
+                }
+            }
+            if sum_overflow || sum_w <= con.degree {
+                continue;
+            }
+            let cap = sum_w - con.degree;
+            // Ordenar literales por `lit_val` creciente (más cercanos a falso primero) para formar cubierta violada.
+            let mut items: Vec<(f64, u128, u32)> = con
+                .terms
+                .iter()
+                .map(|&(w, lit)| (lit_val(lit), w, lit))
+                .collect();
+            items.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+            let mut wsum: u128 = 0;
+            let mut cover_len = 0usize;
+            for &( _, w, _ ) in &items {
+                wsum = wsum.saturating_add(w);
+                cover_len += 1;
+                if wsum > cap {
+                    break;
+                }
+            }
+            if wsum <= cap || cover_len < 2 {
+                continue;
+            }
+            // Minimizar cubierta eliminando primero los literales con mayor `lit_val`.
+            let mut cover: Vec<(f64, u128, u32)> = items[..cover_len].to_vec();
+            cover.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut minimal: Vec<(u128, u32)> = Vec::with_capacity(cover.len());
+            for (_, w, lit) in cover {
+                if wsum - w > cap {
+                    wsum -= w;
+                } else {
+                    minimal.push((w, lit));
+                }
+            }
+            if minimal.len() < 2 {
+                continue;
+            }
+            let m_div = minimal.iter().map(|&(w, _)| w).max().unwrap_or(1);
+            if m_div <= 1 || wsum <= cap || wsum - cap > m_div {
+                continue;
+            }
+            let mut in_cover: HashSet<u32> = HashSet::with_capacity(minimal.len());
+            for &(_, lit) in &minimal {
+                in_cover.insert(lit);
+            }
+
+            // Construir cubierta elevada exacta por debilitamiento + división `Div(m_div)`.
+            let mut cut_terms: Vec<(u128, u32)> = Vec::with_capacity(minimal.len() + 8);
+            let mut new_deg: u128 = 1;
+            let mut lhs_val = 0.0_f64;
+            for &(_, lit) in &minimal {
+                cut_terms.push((1, lit));
+                lhs_val += lit_val(lit);
+            }
+            let mut ops: Vec<PolOp> = Vec::new();
+            let mut big_nums: Vec<u128> = Vec::new();
+            if trace {
+                ops.push(PolOp::Id(con.proof_id));
+            }
+            for &(w, lit) in &con.terms {
+                if in_cover.contains(&lit) {
+                    continue;
+                }
+                let q = w / m_div;
+                let r = w % m_div;
+                if q == 0 {
+                    if trace {
+                        ops.push(PolOp::Weaken(lit >> 1));
+                    }
+                } else {
+                    if r > 0 && trace {
+                        ops.push(PolOp::Lit(lit ^ 1));
+                        if r > 1 {
+                            push_mul(&mut ops, &mut big_nums, r);
+                        }
+                        ops.push(PolOp::Add);
+                    }
+                    cut_terms.push((q, lit));
+                    new_deg = new_deg.saturating_add(q);
+                    lhs_val += (q as f64) * lit_val(lit);
+                }
+            }
+            let viol = (new_deg as f64) - lhs_val;
+            if viol > 0.04 {
+                if trace {
+                    push_div(&mut ops, &mut big_nums, m_div);
+                }
+                let mut sat_needed = false;
+                for (w, _) in &mut cut_terms {
+                    if *w > new_deg {
+                        *w = new_deg;
+                        sat_needed = true;
+                    }
+                }
+                if sat_needed && trace {
+                    ops.push(PolOp::Sat);
+                }
+                cut_terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let hash = Self::cut_hash(&cut_terms, new_deg);
+                if !self.seen_cuts.contains(&hash) {
+                    candidates.push(CutCandidate { viol, terms: cut_terms, deg: new_deg, ops, big_nums });
+                }
+            }
+
+            // 1b. Corte MIR / división directa 1-fila (`Div(d)` + `Sat`) sobre pesos fraccionales clave.
+            let mut tried_divs = [0u128; 2];
+            let mut n_divs = 0usize;
+            for &(lv, w, _) in &items {
+                if lv > 0.05 && lv < 0.95 && w > 1 && w < con.degree && !tried_divs[..n_divs].contains(&w) {
+                    tried_divs[n_divs] = w;
+                    n_divs += 1;
+                    if n_divs == 2 {
+                        break;
+                    }
+                }
+            }
+            for &d in &tried_divs[..n_divs] {
+                let d_deg = ceil_div(con.degree, d);
+                if d_deg <= 1 {
+                    continue;
+                }
+                let mut lhs_d = 0.0_f64;
+                let mut sat_d = false;
+                for &(w, lit) in &con.terms {
+                    let cw = ceil_div(w, d);
+                    let sw = if cw > d_deg {
+                        sat_d = true;
+                        d_deg
+                    } else {
+                        cw
+                    };
+                    lhs_d += (sw as f64) * lit_val(lit);
+                }
+                let viol_d = (d_deg as f64) - lhs_d;
+                if viol_d > 0.08 {
+                    let mut d_terms: Vec<(u128, u32)> = con
+                        .terms
+                        .iter()
+                        .map(|&(w, lit)| (ceil_div(w, d).min(d_deg), lit))
+                        .collect();
+                    d_terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let hash = Self::cut_hash(&d_terms, d_deg);
+                    if !self.seen_cuts.contains(&hash) {
+                        let mut d_ops = Vec::new();
+                        let mut d_big = Vec::new();
+                        if trace {
+                            d_ops.push(PolOp::Id(con.proof_id));
+                            push_div(&mut d_ops, &mut d_big, d);
+                            if sat_d {
+                                d_ops.push(PolOp::Sat);
+                            }
+                        }
+                        candidates.push(CutCandidate {
+                            viol: viol_d,
+                            terms: d_terms,
+                            deg: d_deg,
+                            ops: d_ops,
+                            big_nums: d_big,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Cortes Chvátal-Gomory 0-1/2 sobre restricciones de cobertura unitaria (`sum_{S} r_i`, `Div(2)`).
+        if unit_cover_rows.len() >= 3 && candidates.len() < budget {
+            unit_cover_rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut local_seen: HashSet<u64> = HashSet::new();
+            let scan_limit = unit_cover_rows.len().min(1200);
+            for &(_, start_cid) in &unit_cover_rows[..scan_limit] {
+                if candidates.len() >= budget * 2 {
+                    break;
+                }
+                let mut used_rows: Vec<usize> = vec![start_cid];
+                let mut used_set: HashSet<usize> = HashSet::from([start_cid]);
+                let mut cnt: HashMap<u32, u128> = HashMap::new();
+                for &(_, lit) in &solver.constraints[start_cid].terms {
+                    *cnt.entry(lit).or_insert(0) += 1;
+                }
+                let mut odd_w: f64 = cnt
+                    .iter()
+                    .filter(|&(_, &c)| (c & 1) == 1)
+                    .map(|(&lit, _)| x_full[(lit >> 1) as usize])
+                    .sum();
+                let mut tot_sl = *unit_row_slack.get(&start_cid).unwrap_or(&0.0);
+
+                for _step in 0..6 {
+                    let mut nbrs: HashSet<usize> = HashSet::new();
+                    for (&lit, &c) in &cnt {
+                        if (c & 1) == 1 && x_full[(lit >> 1) as usize] > 0.05 {
+                            if let Some(rows_for_lit) = var_to_unit_rows.get(&lit) {
+                                for &r2 in rows_for_lit {
+                                    if !used_set.contains(&r2) {
+                                        nbrs.insert(r2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if nbrs.is_empty() {
+                        break;
+                    }
+                    let mut best_r: Option<usize> = None;
+                    let mut best_score = f64::INFINITY;
+                    let mut nbr_list: Vec<usize> = nbrs.into_iter().collect();
+                    nbr_list.sort_unstable();
+                    for r2 in nbr_list {
+                        let sl2 = *unit_row_slack.get(&r2).unwrap_or(&1.0);
+                        if tot_sl + sl2 >= 0.92 {
+                            continue;
+                        }
+                        let mut delta = 0.0_f64;
+                        for &(_, lit) in &solver.constraints[r2].terms {
+                            let xv = x_full[(lit >> 1) as usize];
+                            if xv > 1e-6 {
+                                if cnt.get(&lit).copied().unwrap_or(0) & 1 == 1 {
+                                    delta -= xv;
+                                } else {
+                                    delta += xv;
+                                }
+                            }
+                        }
+                        let sc_val = odd_w + delta + sl2;
+                        if sc_val < best_score {
+                            best_score = sc_val;
+                            best_r = Some(r2);
+                        }
+                    }
+                    let Some(r_pick) = best_r else { break };
+                    used_rows.push(r_pick);
+                    used_set.insert(r_pick);
+                    tot_sl += *unit_row_slack.get(&r_pick).unwrap_or(&0.0);
+                    for &(_, lit) in &solver.constraints[r_pick].terms {
+                        *cnt.entry(lit).or_insert(0) += 1;
+                    }
+                    odd_w = cnt
+                        .iter()
+                        .filter(|&(_, &c)| (c & 1) == 1)
+                        .map(|(&lit, _)| x_full[(lit >> 1) as usize])
+                        .sum();
+
+                    if (used_rows.len() & 1) == 1 && used_rows.len() >= 3 {
+                        let rhs_cut = ((used_rows.len() + 1) / 2) as u128;
+                        let mut lhs = 0.0_f64;
+                        for (&lit, &c) in &cnt {
+                            lhs += (ceil_div(c, 2) as f64) * x_full[(lit >> 1) as usize];
+                        }
+                        let viol = (rhs_cut as f64) - lhs;
+                        if viol > 0.06 {
+                            let mut cut_terms: Vec<(u128, u32)> = cnt
+                                .iter()
+                                .map(|(&lit, &c)| (ceil_div(c, 2).min(rhs_cut), lit))
+                                .collect();
+                            let sat_needed = cnt.values().any(|&c| ceil_div(c, 2) > rhs_cut);
+                            cut_terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            let hash = Self::cut_hash(&cut_terms, rhs_cut);
+                            if !self.seen_cuts.contains(&hash) && local_seen.insert(hash) {
+                                let mut ops = Vec::new();
+                                if trace {
+                                    ops.push(PolOp::Id(solver.constraints[used_rows[0]].proof_id));
+                                    for &rcid in &used_rows[1..] {
+                                        ops.push(PolOp::Id(solver.constraints[rcid].proof_id));
+                                        ops.push(PolOp::Add);
+                                    }
+                                    ops.push(PolOp::Div(2));
+                                    if sat_needed {
+                                        ops.push(PolOp::Sat);
+                                    }
+                                }
+                                candidates.push(CutCandidate {
+                                    viol,
+                                    terms: cut_terms,
+                                    deg: rhs_cut,
+                                    ops,
+                                    big_nums: Vec::new(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return (Vec::new(), false);
+        }
+        candidates.sort_unstable_by(|a, b| b.viol.total_cmp(&a.viol));
+
+        solver.backjump(0);
+        let mut added_cids: Vec<usize> = Vec::new();
+        for cand in candidates {
+            if added_cids.len() >= budget {
+                break;
+            }
+            let hash = Self::cut_hash(&cand.terms, cand.deg);
+            if !self.seen_cuts.insert(hash) {
+                continue;
+            }
+            let pid = if let Some(log) = proof.as_deref_mut() {
+                log.emit_pol(&cand.ops, &cand.big_nums)
+            } else {
+                0
+            };
+            let new_cid = solver.constraints.len();
+            if let Some(confl) = solver.add_constraint(cand.terms, cand.deg, pid, false, 1) {
+                if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                    return (added_cids, true);
+                }
+            }
+            if let Some(confl) = solver.propagate() {
+                if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                    return (added_cids, true);
+                }
+            }
+            added_cids.push(new_cid);
+            self.cuts_added += 1;
+        }
+        self.append_cut_rows(solver, &added_cids);
+        (added_cids, false)
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.stalled_slices >= 5 && (self.cuts_exhausted || self.cuts_added >= MAX_DUAL_CUTS)
+    }
+
+    /// Rebanada progresiva durante el bucle de búsqueda/LNS: alterna rondas de PDLP con
+    /// separación periódica de cortes globalmente válidos y recertifica `lower_bound` en `i128`.
+    /// Devuelve `(Option<DualCertificate mejorado>, contradiccion_nivel_0)`.
+    fn progressive_step<W: Write>(
+        &mut self,
+        solver: &mut CpSolver,
+        mut proof: Option<&mut OpbProofWriter<W>>,
+        stop: Option<&AtomicBool>,
+    ) -> (Option<DualCertificate>, bool) {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return (None, false);
+        }
+        self.slices_run += 1;
+        let mut cuts_added_now = false;
+        // Separar cortes globalmente válidos periódicamente tras estabilizar el LP inicial.
+        let should_separate = !self.cuts_exhausted
+            && self.cuts_added < MAX_DUAL_CUTS
+            && self.total_iters >= 240
+            && (self.slices_run == 1 || self.slices_run % 2 == 0)
+            && self.stalled_slices < 5;
+        if should_separate {
+            let max_new = if self.cuts_added == 0 { 360 } else { 200 };
+            let (added, unsat) = self.separate_and_add_cuts(solver, proof.as_deref_mut(), max_new, stop);
+            if unsat {
+                return (None, true);
+            }
+            if added.is_empty() {
+                self.cuts_exhausted = true;
+            } else {
+                cuts_added_now = true;
+                self.stalled_slices = 0;
+            }
+        }
+        let (cert, f64_progressed) = self.run_pdlp_slice(solver, 240, 36_000_000, cuts_added_now, stop);
+        if cert.is_some() {
+            self.stalled_slices = 0;
+        } else if !cuts_added_now && !f64_progressed {
+            self.stalled_slices += 1;
+        }
+        (cert, false)
+    }
 }
 
 /// Calcula una cota inferior dual matemáticamente válida para `min: obj_terms` sobre las
@@ -2996,7 +3932,7 @@ fn compute_root_lower_bound(
     obj_terms: &[(i64, i32)],
     upper_bound: Option<i128>,
     stop: Option<&AtomicBool>,
-) -> (Option<i128>, Option<DualCertificate>) {
+) -> (Option<i128>, Option<DualCertificate>, Option<DualRefiner>) {
     let vars = solver.vars;
     let mut obj_coeff = vec![0i128; vars];
     let mut obj_const: i128 = 0;
@@ -3006,20 +3942,20 @@ fn compute_root_lower_bound(
         }
         let v = lit.unsigned_abs() as usize - 1;
         if v >= vars {
-            return (None, None);
+            return (None, None, None);
         }
         let ci = i128::from(c);
         let next_v = if lit > 0 {
             obj_coeff[v].checked_add(ci)
         } else {
             let Some(next_c) = obj_const.checked_add(ci) else {
-                return (None, None);
+                return (None, None, None);
             };
             obj_const = next_c;
             obj_coeff[v].checked_sub(ci)
         };
         let Some(val) = next_v else {
-            return (None, None);
+            return (None, None, None);
         };
         obj_coeff[v] = val;
     }
@@ -3036,8 +3972,8 @@ fn compute_root_lower_bound(
             fav[v] = true;
             is_fixed[v] = true;
             fixed_val[v] = true;
-            let Some(b) = base_lb.checked_add(obj_coeff[v]) else { return (None, None); };
-            let Some(f) = fixed_obj_const.checked_add(obj_coeff[v]) else { return (None, None); };
+            let Some(b) = base_lb.checked_add(obj_coeff[v]) else { return (None, None, None); };
+            let Some(f) = fixed_obj_const.checked_add(obj_coeff[v]) else { return (None, None, None); };
             base_lb = b;
             fixed_obj_const = f;
         } else if val == -1 {
@@ -3046,7 +3982,7 @@ fn compute_root_lower_bound(
             fixed_val[v] = false;
         } else if obj_coeff[v] < 0 {
             fav[v] = true;
-            let Some(b) = base_lb.checked_add(obj_coeff[v]) else { return (None, None); };
+            let Some(b) = base_lb.checked_add(obj_coeff[v]) else { return (None, None, None); };
             base_lb = b;
         }
     }
@@ -3152,7 +4088,9 @@ fn compute_root_lower_bound(
     }
 
     // Relajación dual conjunta cuando hay múltiples restricciones acopladas.
+    let mut refiner_out: Option<DualRefiner> = None;
     if orig_cids.len() >= 2 && !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        let mut simplex_optimal = false;
         if let Some(lp) = DualLpData::build(solver, &orig_cids, &obj_coeff, &is_fixed, &fixed_val) {
             let map_primal = |x_free: &[f64]| -> Vec<f64> {
                 let mut full = vec![0.0_f64; vars];
@@ -3167,9 +4105,8 @@ fn compute_root_lower_bound(
                 }
                 full
             };
-            let mut simplex_tried = false;
-            if let Some((lambdas, x_free)) = solve_dual_simplex_multipliers(&lp, stop) {
-                simplex_tried = true;
+            if let Some((lambdas, x_free, lp_opt)) = solve_dual_simplex_multipliers(&lp, stop) {
+                simplex_optimal = lp_opt;
                 if let Some(mut cert) = certify_dual_multipliers(
                     solver, &orig_cids, &obj_coeff, obj_const, &is_fixed, &fixed_val, &lambdas,
                 ) {
@@ -3182,36 +4119,43 @@ fn compute_root_lower_bound(
                     }
                 }
             }
-            // Si el problema excedió el tamaño de tableau o el simplex no cerró el hueco,
-            // ejecutar también ascenso subgradiente lagrangiano (disperso y acotado).
-            if (!simplex_tried || upper_bound.is_none_or(|ub| best_lb < ub))
-                && !stop.is_some_and(|s| s.load(Ordering::Acquire))
-            {
-                if let Some((lambdas, x_bar)) =
-                    solve_lagrangian_subgradient(&lp, fixed_obj_const as f64, upper_bound, stop)
-                {
-                    let mapped_x = map_primal(&x_bar);
-                    if let Some(mut cert) = certify_dual_multipliers(
-                        solver, &orig_cids, &obj_coeff, obj_const, &is_fixed, &fixed_val, &lambdas,
-                    ) {
-                        cert.primal_lp = Some(mapped_x.clone());
-                        if cert.lower_bound > best_lb {
-                            best_lb = cert.lower_bound;
-                        }
-                        if best_cert.as_ref().is_none_or(|prev| cert.lower_bound > prev.lower_bound) {
-                            best_cert = Some(cert);
-                        } else if let Some(prev) = best_cert.as_mut() {
-                            if prev.primal_lp.is_none() {
-                                prev.primal_lp = Some(mapped_x);
-                            }
+        }
+        // En instancias grandes (donde el tableau del Simplex Dual no aplica o no completó
+        // el óptimo LP), ejecutar el optimizador PDLP disperso con pulido exacto por coordenadas
+        // y conservarlo vivo para refinamiento progresivo y separación de cortes durante la búsqueda.
+        if !simplex_optimal
+            && upper_bound.is_none_or(|ub| best_lb < ub)
+            && !stop.is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            if let Some(mut refiner) = DualRefiner::new(
+                solver,
+                &orig_cids,
+                obj_coeff,
+                obj_const,
+                fixed_obj_const,
+                is_fixed,
+                fixed_val,
+                best_lb,
+            ) {
+                // Rebanada inicial rápida en raíz (no retrasa la búsqueda primal/LNS).
+                if let (Some(cert), _) = refiner.run_pdlp_slice(solver, 320, 45_000_000, true, stop) {
+                    if cert.lower_bound > best_lb {
+                        best_lb = cert.lower_bound;
+                    }
+                    if best_cert.as_ref().is_none_or(|prev| cert.lower_bound > prev.lower_bound) {
+                        best_cert = Some(cert);
+                    } else if let Some(prev) = best_cert.as_mut() {
+                        if prev.primal_lp.is_none() {
+                            prev.primal_lp = cert.primal_lp;
                         }
                     }
                 }
+                refiner_out = Some(refiner);
             }
         }
     }
 
-    (Some(best_lb), best_cert)
+    (Some(best_lb), best_cert, refiner_out)
 }
 
 /// Cota inferior dual independiente para problemas OPB (útil también en la ruta CNF con `--cnf`).
@@ -3308,6 +4252,7 @@ struct LnsEngine {
     margins: Vec<i128>,
     margin_overflowed: Vec<bool>,
     dual_ref_fixed_sum: Option<i128>,
+    dual_ref_valid: bool,
     margins_version: u64,
     /// Incumbente de trabajo para escape de óptimos locales (ruin-and-recreate / multi-trayectoria);
     /// jamás se emite a VeriPB ni reemplaza `best` salvo mejora estricta validada.
@@ -3460,6 +4405,7 @@ impl LnsEngine {
             margins: vec![0; orig_count],
             margin_overflowed: vec![false; orig_count],
             dual_ref_fixed_sum: None,
+            dual_ref_valid: false,
             margins_version: 0,
             work: None,
             work_version: 1,
@@ -3577,6 +4523,10 @@ impl LnsEngine {
         }
     }
 
+    fn invalidate_dual_cache(&mut self) {
+        self.dual_ref_valid = false;
+    }
+
     fn refresh_margins(
         &mut self,
         solver: &CpSolver,
@@ -3584,35 +4534,39 @@ impl LnsEngine {
         dual_cert: Option<&DualCertificate>,
         version: u64,
     ) {
-        if self.margins_version == version {
+        let margins_stale = self.margins_version != version;
+        if !margins_stale && self.dual_ref_valid {
             return;
         }
-        for cid in 0..self.orig_count {
-            let c = &solver.constraints[cid];
-            let mut lhs: i128 = 0;
-            let mut ovf = false;
-            for &(w, lit) in &c.terms {
-                let v = (lit >> 1) as usize;
-                if ref_model[v + 1] == (lit & 1 == 0) {
-                    match i128::try_from(w).ok().and_then(|wi| lhs.checked_add(wi)) {
-                        Some(s) => lhs = s,
-                        None => {
-                            ovf = true;
-                            lhs = lhs.saturating_add(w as i128);
+        if margins_stale {
+            for cid in 0..self.orig_count {
+                let c = &solver.constraints[cid];
+                let mut lhs: i128 = 0;
+                let mut ovf = false;
+                for &(w, lit) in &c.terms {
+                    let v = (lit >> 1) as usize;
+                    if ref_model[v + 1] == (lit & 1 == 0) {
+                        match i128::try_from(w).ok().and_then(|wi| lhs.checked_add(wi)) {
+                            Some(s) => lhs = s,
+                            None => {
+                                ovf = true;
+                                lhs = lhs.saturating_add(w as i128);
+                            }
                         }
                     }
                 }
-            }
-            match i128::try_from(c.degree).ok().and_then(|di| lhs.checked_sub(di)) {
-                Some(m) if !ovf => {
-                    self.margins[cid] = m;
-                    self.margin_overflowed[cid] = false;
+                match i128::try_from(c.degree).ok().and_then(|di| lhs.checked_sub(di)) {
+                    Some(m) if !ovf => {
+                        self.margins[cid] = m;
+                        self.margin_overflowed[cid] = false;
+                    }
+                    _ => {
+                        self.margins[cid] = lhs.saturating_sub(c.degree as i128);
+                        self.margin_overflowed[cid] = true;
+                    }
                 }
-                _ => {
-                    self.margins[cid] = lhs.saturating_sub(c.degree as i128);
-                    self.margin_overflowed[cid] = true;
-                }
             }
+            self.margins_version = version;
         }
         self.dual_ref_fixed_sum = dual_cert.and_then(|cert| {
             let mut total: i128 = 0;
@@ -3628,7 +4582,7 @@ impl LnsEngine {
             }
             Some(total)
         });
-        self.margins_version = version;
+        self.dual_ref_valid = true;
     }
 
     /// Selecciona la estrategia de vecindario combinando exploración garantizada y peso adaptativo.
@@ -3939,17 +4893,19 @@ impl LnsEngine {
         let rc_scale = dual_cert.map_or(1.0, |c| (c.denom as f64).max(1.0));
         let dm = self.next_delta_mark();
 
-        // Elegir una fila semilla ajustada (o con multiplicador dual activo).
+        // Elegir una fila semilla ajustada (o con multiplicador dual activo dentro de `orig_count`).
         let seed_cid = if let Some(cert) = dual_cert {
             if !cert.multipliers.is_empty() && self.rng.gen_range(4) != 0 {
-                let mut best_c = cert.multipliers[self.rng.gen_range(cert.multipliers.len())].0;
-                for _ in 0..5 {
+                let mut best_c: Option<usize> = None;
+                for _ in 0..6 {
                     let cand = cert.multipliers[self.rng.gen_range(cert.multipliers.len())].0;
-                    if cand < self.orig_count && self.margins[cand] < self.margins[best_c] {
-                        best_c = cand;
+                    if cand < self.orig_count
+                        && best_c.is_none_or(|prev| self.margins[cand] < self.margins[prev])
+                    {
+                        best_c = Some(cand);
                     }
                 }
-                best_c.min(self.orig_count.saturating_sub(1))
+                best_c.unwrap_or_else(|| self.rng.gen_range(self.orig_count.max(1)))
             } else {
                 self.rng.gen_range(self.orig_count.max(1))
             }
@@ -5842,10 +6798,10 @@ fn accept_incumbent<W: Write>(
     cost: i128,
     mut proof: Option<&mut OpbProofWriter<W>>,
     on_improved: &mut Option<&mut dyn FnMut(i128)>,
-) -> bool {
+) -> (bool, u64) {
     let vars = solver.vars;
     let Some(target_deg) = cost.checked_sub(1).and_then(i128::checked_neg) else {
-        return false;
+        return (false, 0);
     };
     if let Some(cb) = on_improved.as_deref_mut() {
         cb(cost);
@@ -5872,21 +6828,21 @@ fn accept_incumbent<W: Write>(
     if deg > 0 {
         if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
             if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                return true;
+                return (true, soli_id);
             }
         }
         if let Some(confl) = solver.propagate() {
             if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                return true;
+                return (true, soli_id);
             }
         }
     }
     if let Some(cert) = dual_cert {
         if inject_dual_cut(solver, cert, cost, soli_id, proof) {
-            return true;
+            return (true, soli_id);
         }
     }
-    false
+    (false, soli_id)
 }
 
 /// Resuelve una sonda de factibilidad OPB con límite estricto de conflictos y rastreo del
@@ -6102,8 +7058,9 @@ pub fn solve_opb_with_hint<W: Write>(
     let incumbent_ub = initial_incumbent.as_ref().map(|&(_, c)| c);
 
     // Cota inferior dual válida y certificado entero exacto sobre restricciones originales + nivel 0.
-    let (root_lb, dual_cert) = compute_root_lower_bound(&solver, obj_terms, incumbent_ub, stop);
-    solver.stats.lower_bound = root_lb;
+    let (mut best_lb, mut dual_cert, mut dual_refiner) =
+        compute_root_lower_bound(&solver, obj_terms, incumbent_ub, stop);
+    solver.stats.lower_bound = best_lb;
 
     // Refinamiento primal guiado por el certificado dual LP (eficiencia subrogada y Chvátal dual CFT).
     let initial_incumbent = if let Some(cert) = dual_cert.as_ref() {
@@ -6112,10 +7069,11 @@ pub fn solve_opb_with_hint<W: Write>(
         initial_incumbent
     };
 
+    let mut last_soli_id: u64 = 0;
     if let Some((model, cost)) = initial_incumbent {
         if cost.checked_sub(1).and_then(i128::checked_neg).is_some() {
             best = Some((model.clone(), cost));
-            if accept_incumbent(
+            let (proved, soli_id) = accept_incumbent(
                 &mut solver,
                 &neg_obj,
                 dual_cert.as_ref(),
@@ -6123,7 +7081,9 @@ pub fn solve_opb_with_hint<W: Write>(
                 cost,
                 proof.as_deref_mut(),
                 &mut on_improved,
-            ) {
+            );
+            last_soli_id = soli_id;
+            if proved {
                 if let Some(log) = proof.as_deref() {
                     solver.stats.proof_lines = log.lines();
                 }
@@ -6136,6 +7096,8 @@ pub fn solve_opb_with_hint<W: Write>(
     let orig_nnz: usize = solver.constraints[..orig_count].iter().map(|c| c.terms.len()).sum();
     let huge_problem = vars >= 1_000 || orig_nnz >= 10_000;
     let mut lns: Option<LnsEngine> = None;
+    let mut bursts_since_dual: usize = 0;
+    let mut dual_every: usize = 5;
     let mut global_slice: u64 = if vars >= 4_000 || orig_nnz >= 40_000 {
         16
     } else if huge_problem {
@@ -6150,7 +7112,7 @@ pub fn solve_opb_with_hint<W: Write>(
         let root_free_count = (0..vars)
             .filter(|&v| !(solver.vals[v << 1] != 0 && solver.levels[v] == 0))
             .count();
-        let can_lns = best.is_some() && root_free_count >= 24 && root_lb.is_none_or(|lb| best.as_ref().unwrap().1 > lb);
+        let can_lns = best.is_some() && root_free_count >= 24 && best_lb.is_none_or(|lb| best.as_ref().unwrap().1 > lb);
         let slice_limit = can_lns.then_some(global_slice);
 
         match solver.search(proof.as_deref_mut(), stop, slice_limit) {
@@ -6159,7 +7121,7 @@ pub fn solve_opb_with_hint<W: Write>(
                 debug_assert!(opb::satisfies(problem, &model));
                 let cost = opb::evaluate(obj_terms, &model);
                 best = Some((model.clone(), cost));
-                if accept_incumbent(
+                let (proved, soli_id) = accept_incumbent(
                     &mut solver,
                     &neg_obj,
                     dual_cert.as_ref(),
@@ -6167,7 +7129,9 @@ pub fn solve_opb_with_hint<W: Write>(
                     cost,
                     proof.as_deref_mut(),
                     &mut on_improved,
-                ) {
+                );
+                last_soli_id = soli_id;
+                if proved {
                     if let Some(log) = proof.as_deref() {
                         solver.stats.proof_lines = log.lines();
                     }
@@ -6224,57 +7188,135 @@ pub fn solve_opb_with_hint<W: Write>(
                     solver.stats.lns_sub_unsat = engine.sub_unsat;
                     solver.stats.lns_sub_budget = engine.sub_budget;
                     halted_now = halted;
+                    bursts_since_dual += 1;
+
+                    let mut burst_improved = false;
                     if let Some((new_model, new_cost)) = improved {
                         if new_cost < cur_incumbent.1 && opb::satisfies(problem, &new_model) {
+                            burst_improved = true;
                             any_improved = true;
                             best = Some((new_model.clone(), new_cost));
                             cur_incumbent = (new_model.clone(), new_cost);
-                            let hit_lb = root_lb.is_some_and(|lb| new_cost <= lb);
+                            let hit_lb = best_lb.is_some_and(|lb| new_cost <= lb);
                             if defer_cuts && !hit_lb {
                                 pending_global_inject = true;
                                 if let Some(cb) = on_improved.as_deref_mut() {
                                     cb(new_cost);
                                 }
-                                if halted {
-                                    break;
+                            } else {
+                                pending_global_inject = false;
+                                if !halted {
+                                    let (proved, soli_id) = accept_incumbent(
+                                        &mut solver,
+                                        &neg_obj,
+                                        dual_cert.as_ref(),
+                                        &new_model,
+                                        new_cost,
+                                        proof.as_deref_mut(),
+                                        &mut on_improved,
+                                    );
+                                    last_soli_id = soli_id;
+                                    if proved {
+                                        if let Some(log) = proof.as_deref() {
+                                            solver.stats.proof_lines = log.lines();
+                                        }
+                                        let (m, c) = best.unwrap();
+                                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                                    }
+                                } else if let Some(cb) = on_improved.as_deref_mut() {
+                                    cb(new_cost);
                                 }
-                                continue;
                             }
-                            pending_global_inject = false;
-                            if !halted
-                                && accept_incumbent(
-                                    &mut solver,
-                                    &neg_obj,
-                                    dual_cert.as_ref(),
-                                    &new_model,
-                                    new_cost,
-                                    proof.as_deref_mut(),
-                                    &mut on_improved,
-                                )
-                            {
+                            if halted || hit_lb {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Refinamiento dual progresivo seguro (determinista por ráfagas) cuando el
+                    // problema grande no cerró el LP en raíz: mejora `lower_bound` y actualiza
+                    // costes reducidos / `primal_lp` para LNS sin degradar el ritmo primal.
+                    if !halted && bursts_since_dual >= dual_every {
+                        let mut retire_refiner = false;
+                        if let Some(refiner) = dual_refiner.as_mut() {
+                            bursts_since_dual = 0;
+                            let (maybe_cert, cut_unsat) =
+                                refiner.progressive_step(&mut solver, proof.as_deref_mut(), stop);
+                            if cut_unsat {
                                 if let Some(log) = proof.as_deref() {
                                     solver.stats.proof_lines = log.lines();
                                 }
-                                let (m, c) = best.unwrap();
-                                return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                                return match best {
+                                    Some((m, c)) => (CpOutcome::Optimum { model: m, cost: c }, solver.stats),
+                                    None => (CpOutcome::Unsat, solver.stats),
+                                };
                             }
-                            if halted {
-                                if let Some(cb) = on_improved.as_deref_mut() {
-                                    cb(new_cost);
+                            let mut lb_raised = false;
+                            if let Some(new_cert) = maybe_cert {
+                                if best_lb.is_none_or(|prev| new_cert.lower_bound > prev) {
+                                    lb_raised = true;
+                                    best_lb = Some(new_cert.lower_bound);
+                                    solver.stats.lower_bound = best_lb;
+                                    dual_cert = Some(new_cert);
+                                    engine.invalidate_dual_cache();
+                                    if best_lb.is_some_and(|lb| lb >= cur_incumbent.1) {
+                                        if pending_global_inject {
+                                            pending_global_inject = false;
+                                            let mut no_cb: Option<&mut dyn FnMut(i128)> = None;
+                                            let (proved, soli_id) = accept_incumbent(
+                                                &mut solver,
+                                                &neg_obj,
+                                                dual_cert.as_ref(),
+                                                &cur_incumbent.0,
+                                                cur_incumbent.1,
+                                                proof.as_deref_mut(),
+                                                &mut no_cb,
+                                            );
+                                            last_soli_id = soli_id;
+                                            if proved {
+                                                if let Some(log) = proof.as_deref() {
+                                                    solver.stats.proof_lines = log.lines();
+                                                }
+                                                let (m, c) = best.unwrap();
+                                                return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                                            }
+                                        } else if (last_soli_id != 0 || proof.is_none())
+                                            && inject_dual_cut(
+                                                &mut solver,
+                                                dual_cert.as_ref().unwrap(),
+                                                cur_incumbent.1,
+                                                last_soli_id,
+                                                proof.as_deref_mut(),
+                                            )
+                                        {
+                                            if let Some(log) = proof.as_deref() {
+                                                solver.stats.proof_lines = log.lines();
+                                            }
+                                            let (m, c) = best.unwrap();
+                                            return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                                        }
+                                    }
                                 }
-                                break;
                             }
-                            if hit_lb {
-                                break;
+                            if lb_raised {
+                                dual_every = (dual_every + 1).min(8);
+                            } else {
+                                dual_every = (dual_every * 2).min(48);
                             }
-                            continue;
+                            retire_refiner = refiner.is_exhausted();
+                        }
+                        if retire_refiner {
+                            dual_refiner = None;
                         }
                     }
-                    break;
+
+                    if !burst_improved || halted {
+                        break;
+                    }
                 }
                 if pending_global_inject && !halted_now {
                     let mut no_cb: Option<&mut dyn FnMut(i128)> = None;
-                    if accept_incumbent(
+                    let (proved, soli_id) = accept_incumbent(
                         &mut solver,
                         &neg_obj,
                         dual_cert.as_ref(),
@@ -6282,7 +7324,9 @@ pub fn solve_opb_with_hint<W: Write>(
                         cur_incumbent.1,
                         proof.as_deref_mut(),
                         &mut no_cb,
-                    ) {
+                    );
+                    last_soli_id = soli_id;
+                    if proved {
                         if let Some(log) = proof.as_deref() {
                             solver.stats.proof_lines = log.lines();
                         }
@@ -6307,7 +7351,7 @@ pub fn solve_opb_with_hint<W: Write>(
                     if let Some(log) = proof.as_deref() {
                         solver.stats.proof_lines = log.lines();
                     }
-                    let lb = match (&best, root_lb) {
+                    let lb = match (&best, best_lb) {
                         (Some((_, cost)), Some(lb)) => Some(lb.min(*cost)),
                         (_, lb) => lb,
                     };
@@ -6318,7 +7362,7 @@ pub fn solve_opb_with_hint<W: Write>(
                 if let Some(log) = proof.as_deref() {
                     solver.stats.proof_lines = log.lines();
                 }
-                let lb = match (&best, root_lb) {
+                let lb = match (&best, best_lb) {
                     (Some((_, cost)), Some(lb)) => Some(lb.min(*cost)),
                     (_, lb) => lb,
                 };

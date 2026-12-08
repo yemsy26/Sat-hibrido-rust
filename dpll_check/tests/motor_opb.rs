@@ -1134,7 +1134,11 @@ fn lns_a1_a2_large_dense_knapsack_and_set_cover_progress_and_telemetry() {
     }
     assert!(mkp_costs[1] <= mkp_costs[0], "A1: 3s ({}) no debe empeorar 1s ({})", mkp_costs[1], mkp_costs[0]);
     if mkp_1s.status.code() == Some(124) && mkp_3s.status.code() == Some(124) {
-        assert_eq!(mkp_lbs[0], mkp_lbs[1], "A1: lower_bound debe ser estable en timeout");
+        assert!(
+            mkp_lbs[1] >= mkp_lbs[0] && mkp_lbs[1] <= mkp_costs[1],
+            "A1/A3: lower_bound debe ser monotono y <= cost ({} -> {}, cost {})",
+            mkp_lbs[0], mkp_lbs[1], mkp_costs[1],
+        );
     }
 
     // 2. A2: Cobertura de conjuntos grande (1200 conjuntos x 900 elementos, rhs en {1,2}).
@@ -1299,4 +1303,184 @@ fn hint_primal_bound_is_never_worse_in_opb_and_wbo_even_under_short_timeout() {
     .unwrap();
     assert_eq!(sol_infeas.status, Status::Sat);
     assert!(sol_infeas.model_checked);
+}
+
+#[test]
+fn a3_progressive_lower_bound_improves_on_large_set_cover_and_knapsack() {
+    let scratch = Scratch::new("a3_progressive_lb");
+
+    // 1. Mochila multidimensional grande (2500 vars x 300 restricciones de ancho 50):
+    //    `m*(n+m) = 840_000 > 350_000` activa el refinador dual PDLP + cortes certificados.
+    let mkp_text = generate_dense_sparse_knapsack(2500, 300, 50, 0x4133_2500_0300);
+    let mkp_prob = motor_core::opb::parse(&mkp_text).unwrap();
+    let mkp_obj = mkp_prob.objective.as_deref().unwrap();
+    let mkp_root_lb = motor_core::cutting_planes::objective_lower_bound(&mkp_prob)
+        .expect("esperada cota inferior inicial en mochila grande");
+    let mkp_in = scratch.file("a3_mkp_2500x300.opb", &mkp_text);
+
+    let mkp_out = motor(&["solve", &mkp_in, "--no-verify", "--json", "--seed", "7", "--timeout", "3"]);
+    assert!(
+        matches!(mkp_out.status.code(), Some(30 | 124)),
+        "A3 mochila: codigo inesperado {:?}\n{}",
+        mkp_out.status.code(),
+        String::from_utf8_lossy(&mkp_out.stderr),
+    );
+    let mkp_stdout = String::from_utf8_lossy(&mkp_out.stdout);
+    let mkp_last = mkp_stdout.lines().last().expect("sin JSON en mochila");
+    assert!(mkp_last.contains("\"model_checked\":true"), "{mkp_last}");
+    let mkp_cost = i128::from(parse_json_i64_field(mkp_last, "cost").expect("sin cost"));
+    let mkp_lb = i128::from(parse_json_i64_field(mkp_last, "lower_bound").expect("sin lower_bound"));
+    assert!(
+        mkp_lb > mkp_root_lb,
+        "A3 mochila: lower_bound progresivo ({mkp_lb}) debe superar la cota inicial de raiz ({mkp_root_lb})"
+    );
+    assert!(mkp_lb <= mkp_cost, "A3 mochila: lower_bound ({mkp_lb}) > cost ({mkp_cost})");
+    if mkp_out.status.code() == Some(30) {
+        assert_eq!(mkp_lb, mkp_cost, "A3 mochila: en OPTIMUM debe cumplirse lower_bound == cost");
+    }
+    let mut mkp_assign = vec![false; mkp_prob.variables as usize + 1];
+    for lit in parse_json_model(mkp_last) {
+        mkp_assign[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    assert!(motor_core::opb::satisfies(&mkp_prob, &mkp_assign));
+    assert_eq!(motor_core::opb::evaluate(mkp_obj, &mkp_assign), mkp_cost);
+
+    // 2. Cobertura de conjuntos grande (3000 conjuntos x 3000 elementos, ancho 10):
+    //    el refinamiento progresivo PDLP + cortes 0-1/2 debe elevar `lower_bound` sobre la cota inicial.
+    let sc_text = generate_large_multiset_cover(3000, 3000, 10, 0x4133_3000_3000);
+    let sc_prob = motor_core::opb::parse(&sc_text).unwrap();
+    let sc_obj = sc_prob.objective.as_deref().unwrap();
+    let sc_root_lb = motor_core::cutting_planes::objective_lower_bound(&sc_prob)
+        .expect("esperada cota inferior inicial en cobertura grande");
+    let sc_in = scratch.file("a3_sc_3000x3000.opb", &sc_text);
+
+    let sc_out = motor(&["solve", &sc_in, "--no-verify", "--json", "--seed", "7", "--timeout", "3"]);
+    assert!(
+        matches!(sc_out.status.code(), Some(30 | 124)),
+        "A3 cobertura: codigo inesperado {:?}\n{}",
+        sc_out.status.code(),
+        String::from_utf8_lossy(&sc_out.stderr),
+    );
+    let sc_stdout = String::from_utf8_lossy(&sc_out.stdout);
+    let sc_last = sc_stdout.lines().last().expect("sin JSON en cobertura");
+    assert!(sc_last.contains("\"model_checked\":true"), "{sc_last}");
+    let sc_cost = i128::from(parse_json_i64_field(sc_last, "cost").expect("sin cost"));
+    let sc_lb = i128::from(parse_json_i64_field(sc_last, "lower_bound").expect("sin lower_bound"));
+    assert!(
+        sc_lb > sc_root_lb,
+        "A3 cobertura: lower_bound progresivo ({sc_lb}) debe superar la cota inicial de raiz ({sc_root_lb})"
+    );
+    assert!(sc_lb <= sc_cost, "A3 cobertura: lower_bound ({sc_lb}) > cost ({sc_cost})");
+    if sc_out.status.code() == Some(30) {
+        assert_eq!(sc_lb, sc_cost, "A3 cobertura: en OPTIMUM debe cumplirse lower_bound == cost");
+    }
+    let mut sc_assign = vec![false; sc_prob.variables as usize + 1];
+    for lit in parse_json_model(sc_last) {
+        sc_assign[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    assert!(motor_core::opb::satisfies(&sc_prob, &sc_assign));
+    assert_eq!(motor_core::opb::evaluate(sc_obj, &sc_assign), sc_cost);
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn a3_dual_cuts_and_progressive_refinement_are_certified_by_veripb() {
+    let scratch = Scratch::new("a3_veripb");
+    let mut next = generator(0x4133_5650_0520);
+
+    // Instancia mixta (520 vars x 452 restricciones -> m*(n+m) > 350_000) que activa DualRefiner,
+    // dispara `progressive_step` + `separate_and_add_cuts` (cubiertas elevadas, MIR 1-fila y 0-1/2),
+    // y cierra OPTIMUM certificado por VeriPB (`proof_checked: true`, `lower_bound == cost`).
+    let n_vars = 520usize;
+    let mut text = String::from("min: ");
+    // Nucleo de mochila (x1..x28) con beneficios positivos.
+    for j in 1..=28 {
+        let p = 18 + next(35) as i64;
+        text.push_str(&format!("-{p} x{j} "));
+    }
+    // Nucleo de cobertura unitaria (x29..x46) con huecos integrales (cortes 0-1/2).
+    for j in 29..=46 {
+        let c = 5 + next(6) as i64;
+        text.push_str(&format!("+{c} x{j} "));
+    }
+    // Bloques disjuntos de 3 vars (x47..x520) con brecha LP=0 (optimo trivial x_a=1, x_b=x_c=0)
+    // para cruzar `m*(n+m) > 350_000` sin explosión combinatoria.
+    for j in 47..=n_vars {
+        let c = if (j - 47) % 3 == 0 { 1 } else { 40 };
+        text.push_str(&format!("+{c} x{j} "));
+    }
+    text.push_str(";\n");
+
+    // 10 restricciones de mochila sobre x1..x28 (ancho 12, pesos heterogéneos -> cubiertas + MIR).
+    for _ in 0..10 {
+        let mut chosen = Vec::with_capacity(12);
+        while chosen.len() < 12 {
+            let v = 1 + next(28) as usize;
+            if !chosen.contains(&v) {
+                chosen.push(v);
+            }
+        }
+        let mut sum_w: i64 = 0;
+        let mut terms = Vec::with_capacity(12);
+        for v in chosen {
+            let w = 7 + next(29) as i64;
+            sum_w += w;
+            terms.push((v, w));
+        }
+        let cap = (sum_w * 42) / 100;
+        for (v, w) in terms {
+            text.push_str(&format!("-{w} x{v} "));
+        }
+        text.push_str(&format!(">= -{cap} ;\n"));
+    }
+    // 18 restricciones de cobertura unitaria acopladas sobre x29..x46 (ancho 3 -> cortes 0-1/2).
+    for i in 0..18 {
+        let a = 29 + (i % 18);
+        let b = 29 + ((i + 1) % 18);
+        let c = 29 + ((i + 4) % 18);
+        text.push_str(&format!("+1 x{a} +1 x{b} +1 x{c} >= 1 ;\n"));
+    }
+    // 424 restricciones disjuntas (3 por bloque de 3 variables sobre x47..x520) con LP exacto.
+    let mut extra_rows = 0usize;
+    let mut base = 47usize;
+    while base + 2 <= n_vars && extra_rows < 424 {
+        let (a, b, c) = (base, base + 1, base + 2);
+        text.push_str(&format!("+1 x{a} +1 x{b} +1 x{c} >= 1 ;\n"));
+        extra_rows += 1;
+        if extra_rows < 424 {
+            text.push_str(&format!("+1 x{a} +1 x{b} >= 1 ;\n"));
+            extra_rows += 1;
+        }
+        if extra_rows < 424 {
+            text.push_str(&format!("+1 x{a} +1 x{c} >= 1 ;\n"));
+            extra_rows += 1;
+        }
+        base += 3;
+    }
+
+    let prob = motor_core::opb::parse(&text).unwrap();
+    let obj = prob.objective.as_deref().unwrap();
+    let input = scratch.file("a3_mixed_verify.opb", &text);
+
+    let out = motor(&["solve", &input, "--json", "--seed", "7", "--timeout", "25"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(30), "esperado OPTIMUM certificado:\n{stdout}\n{stderr}");
+    let last = stdout.lines().last().expect("sin JSON");
+    assert!(last.contains("\"proof_checked\":true"), "VeriPB debe validar cortes A3: {last}");
+    assert!(last.contains("\"model_checked\":true"), "{last}");
+    let lns_iters = parse_json_i64_field(last, "lns_iters").unwrap_or(0);
+    assert!(
+        lns_iters >= 40,
+        "esperado que LNS + refinamiento dual progresivo (cortes A3) se ejecuten antes de cerrar: lns_iters={lns_iters}, {last}"
+    );
+    let cost = i128::from(parse_json_i64_field(last, "cost").expect("sin cost"));
+    let lb = i128::from(parse_json_i64_field(last, "lower_bound").expect("sin lower_bound"));
+    assert_eq!(lb, cost, "en OPTIMUM certificado lower_bound debe coincidir con cost");
+    let mut assign = vec![false; prob.variables as usize + 1];
+    for lit in parse_json_model(last) {
+        assign[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    assert!(motor_core::opb::satisfies(&prob, &assign));
+    assert_eq!(motor_core::opb::evaluate(obj, &assign), cost);
 }
