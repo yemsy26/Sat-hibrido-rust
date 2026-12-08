@@ -301,6 +301,83 @@ fn unsat_with_core_never_becomes_timeout_and_respects_budget_on_large_cnf() {
 }
 
 #[test]
+fn quickxplain_reduces_large_coloring_cnf_core_and_guarantees_rc20() {
+    // 5-coloreado UNSAT de 100 vertices con un K6 incrustado de forma dispersa y ~450 aristas extra (~2400 clausulas).
+    const N: usize = 100;
+    const K: usize = 5;
+    let mut next = generator(0x7171_cafe_babe_0005);
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let clique = [4, 19, 37, 52, 73, 91];
+    for i in 0..clique.len() {
+        for j in i + 1..clique.len() {
+            edges.push((clique[i], clique[j]));
+        }
+    }
+    while edges.len() < 465 {
+        let u = next(N as u64) as usize;
+        let v = next(N as u64) as usize;
+        if u == v {
+            continue;
+        }
+        let e = if u < v { (u, v) } else { (v, u) };
+        edges.push(e);
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    let mut clauses: Formula = Vec::new();
+    for v in 0..N {
+        clauses.push((0..K).map(|c| (v * K + c + 1) as i32).collect());
+    }
+    for &(u, v) in &edges {
+        for c in 0..K {
+            clauses.push(vec![-((u * K + c + 1) as i32), -((v * K + c + 1) as i32)]);
+        }
+    }
+    // Mezclar deterministamente para dispersar el K6 por toda la formula.
+    for i in (1..clauses.len()).rev() {
+        let j = next((i + 1) as u64) as usize;
+        clauses.swap(i, j);
+    }
+    let total = clauses.len();
+    assert!(total > 2000, "esperadas >2000 clausulas, obtenidas {total}");
+    let problem = Problem::cnf(clauses.clone()).unwrap();
+
+    // 1. Con timeout ajustado de 2 s: QuickXplain + CDCL incremental debe reducir >95% (<= 100 clausulas).
+    let opts = Options {
+        core: true,
+        timeout: Some(Duration::from_secs(2)),
+        ..unchecked()
+    };
+    let sol = solve(&problem, &opts).unwrap();
+    assert_eq!(sol.status, Status::Unsat);
+    assert_eq!(sol.halt, None);
+    assert_eq!(sol.exit_code(), 20);
+    assert!(sol.elapsed < Duration::from_secs(2), "excedio timeout: {:?}", sol.elapsed);
+    let core = sol.unsat_core.expect("esperado unsat_core reducido");
+    assert!(core.len() <= 100, "QuickXplain debio reducir a <=100 clausulas (obtuvo {} de {total})", core.len());
+    let sub: Formula = core.iter().map(|&idx| clauses[idx - 1].clone()).collect();
+    assert_eq!(solve(&Problem::cnf(sub).unwrap(), &unchecked()).unwrap().status, Status::Unsat);
+
+    // 2. Presupuesto de core extremo (30 ms): jamas degrada a Timeout (124); siempre rc=20 y core valido si existe.
+    let ultra_tight = Options {
+        core: true,
+        timeout: Some(Duration::from_secs(2)),
+        core_timeout: Some(Duration::from_millis(30)),
+        ..unchecked()
+    };
+    let sol_tight = solve(&problem, &ultra_tight).unwrap();
+    assert_eq!(sol_tight.status, Status::Unsat);
+    assert_eq!(sol_tight.halt, None);
+    assert_eq!(sol_tight.exit_code(), 20);
+    if let Some(c) = sol_tight.unsat_core {
+        assert!(!c.is_empty() && c.len() <= total);
+        let sub: Formula = c.iter().map(|&idx| clauses[idx - 1].clone()).collect();
+        assert_eq!(solve(&Problem::cnf(sub).unwrap(), &unchecked()).unwrap().status, Status::Unsat);
+    }
+}
+
+#[test]
 #[ignore = "requiere veripb"]
 fn a_formula_in_memory_comes_out_certified() {
     let problem = Problem::dimacs("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n").unwrap();

@@ -2217,6 +2217,265 @@ fn solve_cdcl_inner<'a>(
         SearchOutcome::Yielded => unreachable!("Serial execution has no conflict budget"),
     }
 }
+
+/// Resultado de una sonda incremental bajo supuestos para extracción de `unsat_core`.
+#[derive(Clone, Debug)]
+pub enum CoreProbeResult {
+    /// Subconjunto demostrado insatisfacible; devuelve los grupos (0-based) usados en la refutación.
+    Unsat(Vec<usize>),
+    /// Subconjunto satisfacible.
+    Sat,
+    /// Parado por presupuesto de tiempo o conflictos (inconcluyente).
+    Unknown,
+}
+
+/// Solver CDCL incremental con literales activadores (`~s_g \/ C`) que conserva TODAS las cláusulas
+/// aprendidas entre sondas de QuickXplain (100 % válidas al llevar sus selectores de dependencia).
+pub struct IncrementalCoreSolver {
+    state: State,
+    orig_vars: usize,
+    num_groups: usize,
+}
+
+impl IncrementalCoreSolver {
+    /// Construye un solver incremental agrupando cada cláusula `clauses[i]` bajo `group_of[i] < num_groups`.
+    pub fn new(clauses: &[Vec<i32>], group_of: &[usize], num_groups: usize) -> Self {
+        debug_assert_eq!(clauses.len(), group_of.len());
+        let mut variables: Vec<u32> = clauses
+            .iter()
+            .flatten()
+            .map(|&literal| {
+                assert!(literal != 0 && literal != i32::MIN, "Invalid SAT literal");
+                literal.unsigned_abs()
+            })
+            .collect();
+        variables.sort_unstable();
+        variables.dedup();
+        let orig_vars = variables.len();
+        let total_vars = orig_vars + num_groups;
+        assert!(total_vars < 1 << 30, "Too many variables for incremental core solver");
+
+        let mut state = State::new(total_vars, SolveStats::default());
+        state.stable = true;
+        let mut packed: Vec<u32> = Vec::new();
+        for (clause, &group) in clauses.iter().zip(group_of) {
+            debug_assert!(group < num_groups);
+            packed.clear();
+            packed.extend(clause.iter().map(|&literal| {
+                let variable = variables
+                    .binary_search(&literal.unsigned_abs())
+                    .expect("Variable was indexed") as u32;
+                (variable << 1) | u32::from(literal < 0)
+            }));
+            packed.sort_unstable();
+            packed.dedup();
+            // Las tautologías nunca son necesarias en un núcleo UNSAT.
+            if packed.windows(2).any(|pair| pair[0] ^ 1 == pair[1]) {
+                continue;
+            }
+            for &literal in &packed {
+                state.scores[variable_of(literal)] += 1.0;
+            }
+            let sel_var = (orig_vars + group) as u32;
+            let neg_sel = (sel_var << 1) | 1;
+            packed.push(neg_sel);
+            state.add_original(&packed);
+        }
+
+        // Poblar `queue` con todas las variables (selectores atrás) y `heap` solo con variables originales.
+        for v in orig_vars as u32..total_vars as u32 {
+            state.queue.push(v);
+        }
+        let mut order: Vec<u32> = (0..orig_vars as u32).collect();
+        order.sort_unstable_by(|&a, &b| {
+            state.scores[a as usize]
+                .total_cmp(&state.scores[b as usize])
+                .then_with(|| b.cmp(&a))
+        });
+        for &v in &order {
+            state.queue.push(v);
+            if state.values[(v << 1) as usize] == 0 {
+                state.heap.insert(v, &state.scores);
+            }
+        }
+        state.queue.search = state.queue.last;
+
+        Self { state, orig_vars, num_groups }
+    }
+
+    fn decide_original(&mut self) -> Option<u32> {
+        let orig_limit = self.orig_vars as u32;
+        let variable = loop {
+            let v = self.state.heap.pop(&self.state.scores)?;
+            if v < orig_limit && self.state.values[(v << 1) as usize] == 0 {
+                break v;
+            }
+        };
+        let phase = self.state.phases[variable as usize];
+        Some((variable << 1) | u32::from(phase))
+    }
+
+    /// Extrae el subconjunto exacto de supuestos (`groups`) que implicaron `conflicting_lit = ~a`.
+    fn analyze_final(&mut self, conflicting_lit: u32) -> Vec<usize> {
+        let mut core: Vec<usize> = Vec::new();
+        let a_var = variable_of(conflicting_lit);
+        if a_var >= self.orig_vars {
+            core.push(a_var - self.orig_vars);
+        }
+        if self.state.levels[a_var] == 0 {
+            return core;
+        }
+        self.state.seen[a_var] = true;
+        self.state.analyzed.clear();
+        self.state.analyzed.push(a_var as u32);
+
+        let mut idx = self.state.trail.len();
+        while idx > 0 {
+            idx -= 1;
+            let lit = self.state.trail[idx];
+            let var = variable_of(lit);
+            if !self.state.seen[var] || self.state.levels[var] == 0 {
+                continue;
+            }
+            let reason = self.state.reasons[var];
+            if reason == NO_REASON {
+                // Nivel de decisión `1..=assumptions.len()`: por invariante es un supuesto.
+                debug_assert!(var >= self.orig_vars);
+                if var >= self.orig_vars {
+                    core.push(var - self.orig_vars);
+                }
+            } else if reason & BINARY != 0 {
+                let other = reason ^ BINARY;
+                let ov = variable_of(other);
+                if self.state.levels[ov] > 0 && !self.state.seen[ov] {
+                    self.state.seen[ov] = true;
+                    self.state.analyzed.push(ov as u32);
+                }
+            } else {
+                let start = reason as usize + HEADER;
+                let end = start + self.state.arena[reason as usize] as usize;
+                for pos in start + 1..end {
+                    let other = self.state.arena[pos];
+                    let ov = variable_of(other);
+                    if self.state.levels[ov] > 0 && !self.state.seen[ov] {
+                        self.state.seen[ov] = true;
+                        self.state.analyzed.push(ov as u32);
+                    }
+                }
+            }
+        }
+        for &v in &self.state.analyzed {
+            self.state.seen[v as usize] = false;
+        }
+        self.state.analyzed.clear();
+        core.sort_unstable();
+        core.dedup();
+        core
+    }
+
+    /// Resuelve el subconjunto `active_groups` bajo supuestos reutilizando todas las cláusulas
+    /// aprendidas de llamadas previas, con tope estricto de tiempo (`stop`) y de conflictos.
+    pub fn solve_under_assumptions(
+        &mut self,
+        active_groups: &[usize],
+        stop: &AtomicBool,
+        conflict_limit: Option<u64>,
+    ) -> CoreProbeResult {
+        self.state.backjump(0);
+        if self.state.root_unsat {
+            return CoreProbeResult::Unsat(Vec::new());
+        }
+        if self.state.propagate().is_some() {
+            self.state.root_unsat = true;
+            return CoreProbeResult::Unsat(Vec::new());
+        }
+        // Asegurar que todas las variables originales libres estén en el heap tras cualquier backjump.
+        for v in 0..self.orig_vars as u32 {
+            if self.state.values[(v << 1) as usize] == 0 {
+                self.state.heap.insert(v, &self.state.scores);
+            }
+        }
+
+        let mut assumptions: Vec<u32> = Vec::with_capacity(active_groups.len());
+        for &g in active_groups {
+            debug_assert!(g < self.num_groups);
+            assumptions.push(((self.orig_vars + g) as u32) << 1);
+        }
+
+        let mut local_conflicts: u64 = 0;
+        let mut next_restart_local: u64 = RESTART_INTERVAL;
+        let mut luby: (u64, u64) = (1, 1);
+
+        loop {
+            if stop.load(Ordering::Acquire) {
+                self.state.backjump(0);
+                return CoreProbeResult::Unknown;
+            }
+            if conflict_limit.is_some_and(|cap| local_conflicts >= cap) {
+                self.state.backjump(0);
+                return CoreProbeResult::Unknown;
+            }
+
+            if let Some(conflict) = self.state.propagate() {
+                self.state.stats.conflicts += 1;
+                local_conflicts += 1;
+                let level = self.state.level();
+                if level == 0 {
+                    self.state.root_unsat = true;
+                    return CoreProbeResult::Unsat(Vec::new());
+                }
+                let (backjump_level, lbd) = self.state.analyze(conflict);
+                self.state.backjump(backjump_level);
+                self.state.learn(lbd);
+                continue;
+            }
+
+            if self.state.conflicts >= self.state.next_cleanup {
+                self.state.reduce_database(None);
+            }
+
+            let cur_level = self.state.level();
+            if cur_level < assumptions.len() {
+                let next_a = assumptions[cur_level];
+                match self.state.value(next_a) {
+                    1 => {
+                        // Ya implicado verdadero por supuestos previos: mantener alineación nivel <-> supuesto.
+                        self.state.trail_limits.push(self.state.trail.len());
+                    }
+                    -1 => {
+                        // Contradicción directa contra los supuestos activos: extraer núcleo exacto.
+                        let core = self.analyze_final(next_a ^ 1);
+                        self.state.backjump(0);
+                        return CoreProbeResult::Unsat(core);
+                    }
+                    _ => {
+                        self.state.trail_limits.push(self.state.trail.len());
+                        self.state.assign(next_a, NO_REASON);
+                    }
+                }
+                continue;
+            }
+
+            if local_conflicts >= next_restart_local && cur_level > assumptions.len() {
+                self.state.backjump(assumptions.len());
+                self.state.stats.restarts += 1;
+                let (u, v) = luby;
+                luby = if u & u.wrapping_neg() == v { (u + 1, 1) } else { (u, 2 * v) };
+                next_restart_local = local_conflicts.saturating_add(LUBY_UNIT * v);
+                continue;
+            }
+
+            let Some(decision) = self.decide_original() else {
+                // Todas las variables originales están asignadas sin conflicto: los selectores no asumidos
+                // quedan falsos y satisfacen sus cláusulas desactivadas.
+                self.state.backjump(0);
+                return CoreProbeResult::Sat;
+            };
+            self.state.trail_limits.push(self.state.trail.len());
+            self.state.assign(decision, NO_REASON);
+        }
+    }
+}
 fn signed_model(variables: &[u32], values: impl Iterator<Item = bool>) -> Vec<i32> {
     variables.iter().zip(values).map(|(&id, value)| {
         if value { id as i32 } else { -(id as i32) }

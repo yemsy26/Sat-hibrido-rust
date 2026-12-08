@@ -951,3 +951,71 @@ fn lns_improved_solutions_are_certified_by_veripb() {
     assert!(motor_core::opb::satisfies(&mkp_prob, &mkp_assign));
     assert_eq!(motor_core::opb::evaluate(mkp_prob.objective.as_deref().unwrap(), &mkp_assign), i128::from(cost));
 }
+
+#[test]
+fn quickxplain_opb_core_extracts_minimal_subset_from_large_unsat_under_tight_timeout() {
+    let scratch = Scratch::new("opb_qx_core");
+    let mut next = generator(0x0b0b_5151_cafe_1500);
+    let mut constraints: Vec<String> = Vec::with_capacity(1500);
+    // Nucleo PHP(6, 5) en OPB (11 restricciones sobre x1..x30).
+    let (holes, pigeons) = (5usize, 6usize);
+    for p in 0..pigeons {
+        let mut line = String::new();
+        for h in 0..holes {
+            line.push_str(&format!("+1 x{} ", p * holes + h + 1));
+        }
+        line.push_str(">= 1 ;");
+        constraints.push(line);
+    }
+    for h in 0..holes {
+        let mut line = String::new();
+        for p in 0..pigeons {
+            line.push_str(&format!("-1 x{} ", p * holes + h + 1));
+        }
+        line.push_str(">= -1 ;");
+        constraints.push(line);
+    }
+    // 1489 restricciones satisfacibles de relleno sobre x31..x300.
+    while constraints.len() < 1500 {
+        let mut line = String::new();
+        for _ in 0..5 {
+            let v = 31 + next(270);
+            line.push_str(&format!("+1 x{v} "));
+        }
+        line.push_str(">= 1 ;");
+        constraints.push(line);
+    }
+    for i in (1..constraints.len()).rev() {
+        let j = next((i + 1) as u64) as usize;
+        constraints.swap(i, j);
+    }
+    let text = constraints.join("\n") + "\n";
+    let input = scratch.file("unsat_1500.opb", &text);
+
+    let out = motor(&["solve", &input, "--no-verify", "--json", "--core", "--timeout", "2"]);
+    assert_eq!(out.status.code(), Some(20), "esperado rc=20 (UNSAT), no 124:\n{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.trim();
+    assert!(line.contains("\"status\":\"UNSAT\""), "{line}");
+    let core = parse_json_core(line).expect("esperado core reducido en OPB de 1500 restricciones");
+    assert_eq!(core.len(), 11, "esperado nucleo minimo exacto de 11 restricciones PHP(6,5), obtenido {}", core.len());
+
+    // Verificar que el subconjunto devuelto es UNSAT y que eliminar cualquiera de sus 11 restricciones lo hace SAT.
+    let sub_text: String = core.iter().map(|&idx| format!("{}\n", constraints[idx - 1])).collect();
+    let sub_in = scratch.file("sub_11.opb", &sub_text);
+    assert_eq!(motor(&["solve", &sub_in, "--no-verify"]).status.code(), Some(20));
+    for drop_pos in 0..core.len() {
+        let reduced_text: String = core
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != drop_pos)
+            .map(|(_, &idx)| format!("{}\n", constraints[idx - 1]))
+            .collect();
+        let drop_in = scratch.file("drop_one.opb", &reduced_text);
+        assert_eq!(
+            motor(&["solve", &drop_in, "--no-verify"]).status.code(),
+            Some(10),
+            "al quitar el elemento {drop_pos} del MUS debio ser SAT"
+        );
+    }
+}

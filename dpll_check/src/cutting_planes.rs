@@ -73,6 +73,17 @@ pub enum CpOutcome {
     Stopped { best: Option<(Vec<bool>, i128)>, lower_bound: Option<i128> },
 }
 
+/// Resultado de una sonda OPB de factibilidad con rastreo del DAG de derivación para `--core`.
+#[derive(Clone, Debug)]
+pub enum OpbCoreProbe {
+    /// Demostrado UNSAT; devuelve los índices 1-based de `problem.constraints` usados en la refutación.
+    Unsat(Vec<usize>),
+    /// Satisfacible.
+    Sat,
+    /// Presupuesto de tiempo o conflictos agotado (inconcluyente).
+    Unknown,
+}
+
 /// Escritor de trazas VeriPB 3.0.2 nativas para OPB (`pol`, `soli`, `del id`, `conclusion`).
 pub struct OpbProofWriter<W: Write> {
     sink: W,
@@ -731,6 +742,10 @@ struct CpSolver {
     work: WorkingConstraint,
     asserting_buf: Vec<(usize, u128)>,
     lbd_buf: Vec<usize>,
+    /// Rastreo opcional de padres de derivación (activo solo en sondas `--core`).
+    track_deps: bool,
+    dep_parents: Vec<Vec<usize>>,
+    final_conflict_deps: Vec<usize>,
 }
 
 impl CpSolver {
@@ -759,6 +774,9 @@ impl CpSolver {
             work: WorkingConstraint::new(vars, trace),
             asserting_buf: Vec::new(),
             lbd_buf: Vec::new(),
+            track_deps: false,
+            dep_parents: Vec::new(),
+            final_conflict_deps: Vec::new(),
         }
     }
 
@@ -858,6 +876,9 @@ impl CpSolver {
             used: true,
             deleted: false,
         });
+        if self.track_deps {
+            self.dep_parents.push(Vec::new());
+        }
         if learned {
             self.learned_count += 1;
             self.stats.learned += 1;
@@ -936,6 +957,7 @@ impl CpSolver {
         conflict_cid: usize,
         mut proof: Option<&mut OpbProofWriter<W>>,
     ) -> Option<usize> {
+        let mut used_cids: Vec<usize> = if self.track_deps { vec![conflict_cid] } else { Vec::new() };
         self.work.load(&self.constraints[conflict_cid]);
         self.constraints[conflict_cid].used = true;
         for idx in 0..self.work.active.len() {
@@ -949,6 +971,9 @@ impl CpSolver {
             self.work.weaken_all_to_contradiction();
             if let Some(log) = proof.as_deref_mut() {
                 log.emit_pol(&self.work.ops, &self.work.big_nums);
+            }
+            if self.track_deps {
+                self.final_conflict_deps = used_cids;
             }
             self.root_unsat = true;
             return None;
@@ -968,6 +993,9 @@ impl CpSolver {
                         if let Some(log) = proof.as_deref_mut() {
                             log.emit_pol(&self.work.ops, &self.work.big_nums);
                         }
+                        if self.track_deps {
+                            self.final_conflict_deps = used_cids;
+                        }
                         self.root_unsat = true;
                         return None;
                     }
@@ -979,12 +1007,14 @@ impl CpSolver {
                     };
                     self.decay_scores();
                     self.backjump(bt_level);
+                    let new_cid = self.constraints.len();
                     // Al añadir tras `backjump(bt_level)`, dispara propagación o conflicto inmediato.
-                    if let Some(next_confl) = self.add_constraint(terms, deg, pid, true, lbd) {
+                    let next_confl = self.add_constraint(terms, deg, pid, true, lbd);
+                    if self.track_deps && new_cid < self.dep_parents.len() {
+                        self.dep_parents[new_cid] = used_cids;
+                    }
+                    if let Some(next_confl) = next_confl {
                         // Conflicto inmediato en `bt_level`: continuar análisis en el nivel inferior.
-                        if bt_level == 0 {
-                            return self.analyze_and_learn(next_confl, proof);
-                        }
                         return self.analyze_and_learn(next_confl, proof);
                     }
                     return Some(bt_level);
@@ -995,6 +1025,9 @@ impl CpSolver {
                 self.work.weaken_all_to_contradiction();
                 if let Some(log) = proof.as_deref_mut() {
                     log.emit_pol(&self.work.ops, &self.work.big_nums);
+                }
+                if self.track_deps {
+                    self.final_conflict_deps = used_cids;
                 }
                 self.root_unsat = true;
                 return None;
@@ -1030,12 +1063,20 @@ impl CpSolver {
                 };
                 self.decay_scores();
                 self.backjump(bt);
-                if let Some(next_confl) = self.add_constraint(terms, deg, pid, true, lbd) {
+                let new_cid = self.constraints.len();
+                let next_confl = self.add_constraint(terms, deg, pid, true, lbd);
+                if self.track_deps && new_cid < self.dep_parents.len() {
+                    self.dep_parents[new_cid] = used_cids;
+                }
+                if let Some(next_confl) = next_confl {
                     return self.analyze_and_learn(next_confl, proof);
                 }
                 return Some(bt);
             }
             self.constraints[reason_cid].used = true;
+            if self.track_deps {
+                used_cids.push(reason_cid);
+            }
             // Buscar el coeficiente `b` de `q` en su razón `reason_cid` sin clonar la restricción.
             let b = self.constraints[reason_cid].terms.iter()
                 .find(|&&(_, lit)| lit == q)
@@ -1054,6 +1095,9 @@ impl CpSolver {
                 self.work.weaken_all_to_contradiction();
                 if let Some(log) = proof.as_deref_mut() {
                     log.emit_pol(&self.work.ops, &self.work.big_nums);
+                }
+                if self.track_deps {
+                    self.final_conflict_deps = used_cids;
                 }
                 self.root_unsat = true;
                 return None;
@@ -4511,6 +4555,71 @@ fn accept_incumbent<W: Write>(
         }
     }
     false
+}
+
+/// Resuelve una sonda de factibilidad OPB con límite estricto de conflictos y rastreo del
+/// DAG de derivación: en caso `UNSAT`, devuelve el subconjunto exacto (1-based) de restricciones
+/// originales usadas para derivar la contradicción.
+pub fn solve_opb_unsat_core_probe(
+    problem: &Problem,
+    stop: Option<&AtomicBool>,
+    conflict_limit: Option<u64>,
+) -> OpbCoreProbe {
+    let vars = problem.variables as usize;
+    let mut solver = CpSolver::new(vars, false);
+    solver.track_deps = true;
+
+    let mut orig_input_id: Vec<usize> = Vec::with_capacity(problem.constraints.len());
+    let mut initial_conflict: Option<usize> = None;
+    for (i, c) in problem.constraints.iter().enumerate() {
+        let (terms, deg, _) = normalize_raw(&c.terms, i128::from(c.degree), vars);
+        if deg == 0 {
+            continue;
+        }
+        orig_input_id.push(i + 1);
+        if let Some(confl) = solver.add_constraint(terms, deg, 0, false, 1) {
+            initial_conflict = Some(confl);
+            break;
+        }
+    }
+    let orig_count = orig_input_id.len();
+    let extract_used = |solver: &CpSolver| -> Vec<usize> {
+        let mut visited = vec![false; solver.dep_parents.len()];
+        let mut stack: Vec<usize> = solver.final_conflict_deps.clone();
+        let mut used_orig: Vec<usize> = Vec::new();
+        while let Some(cid) = stack.pop() {
+            if cid >= visited.len() || visited[cid] {
+                continue;
+            }
+            visited[cid] = true;
+            if cid < orig_count {
+                used_orig.push(orig_input_id[cid]);
+            } else {
+                for &parent in &solver.dep_parents[cid] {
+                    if parent < visited.len() && !visited[parent] {
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+        used_orig.sort_unstable();
+        used_orig.dedup();
+        used_orig
+    };
+
+    if let Some(confl) = initial_conflict {
+        solver.analyze_and_learn::<Vec<u8>>(confl, None);
+        return OpbCoreProbe::Unsat(extract_used(&solver));
+    }
+    if let Some(confl) = solver.propagate() {
+        solver.analyze_and_learn::<Vec<u8>>(confl, None);
+        return OpbCoreProbe::Unsat(extract_used(&solver));
+    }
+    match solver.search::<Vec<u8>>(None, stop, conflict_limit) {
+        SearchResult::Sat => OpbCoreProbe::Sat,
+        SearchResult::Unsat => OpbCoreProbe::Unsat(extract_used(&solver)),
+        SearchResult::Stopped | SearchResult::BudgetExceeded => OpbCoreProbe::Unknown,
+    }
 }
 
 /// Resuelve un problema OPB directamente mediante Planos de Corte (sin bit-blasting a CNF),
