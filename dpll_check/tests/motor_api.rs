@@ -541,3 +541,46 @@ fn stopping_during_the_check_gives_no_verdict() {
     assert_eq!(solution.halt, Some(Halt::Timeout));
     assert!(!solution.proof_checked);
 }
+
+#[test]
+fn b7_api_actionable_errors_and_structured_warnings() {
+    // 1. Errores DIMACS/WCNF/hint con linea, descripcion y sugerencia.
+    let err_missing_zero = Problem::dimacs("p cnf 2 1\n1 -2\n").unwrap_err().to_string();
+    assert!(err_missing_zero.contains("linea 2"), "{err_missing_zero}");
+    assert!(err_missing_zero.contains("no termina en '0'"), "{err_missing_zero}");
+    assert!(err_missing_zero.contains("Sugerencia:"), "{err_missing_zero}");
+
+    let err_bad_hdr = Problem::dimacs("p cnf 2\n1 2 0\n").unwrap_err().to_string();
+    assert!(err_bad_hdr.contains("linea 1") && err_bad_hdr.contains("Sugerencia:"), "{err_bad_hdr}");
+
+    let err_var_range = Problem::dimacs("p cnf 2 1\n1 4 0\n").unwrap_err().to_string();
+    assert!(err_var_range.contains("linea 2") && err_var_range.contains("p cnf 4 1") && err_var_range.contains("Sugerencia:"), "{err_var_range}");
+
+    let err_wcnf = Problem::wcnf("h 1 2\n").unwrap_err().to_string();
+    assert!(err_wcnf.contains("linea 1") && err_wcnf.contains("no termina en '0'") && err_wcnf.contains("Sugerencia:"), "{err_wcnf}");
+
+    let err_hint = motor_core::solver::parse_hint("v 1 0 extra\n").unwrap_err().to_string();
+    assert!(err_hint.contains("linea 1") && err_hint.contains("extra") && err_hint.contains("Sugerencia:"), "{err_hint}");
+
+    // 2. Avisos no fatales expuestos en `Problem::warnings()`, `Solution.warnings` y `Solution::to_json()`.
+    let problem = Problem::dimacs("p cnf 4 2\n1 2 0\n1 -1 0\n").unwrap();
+    let codes: Vec<&str> = problem.warnings().iter().map(|w| w.code.as_str()).collect();
+    assert!(codes.contains(&"unused_variable"), "{:?}", problem.warnings());
+    assert!(codes.contains(&"tautological_clause"), "{:?}", problem.warnings());
+    let sol = solve(&problem, &unchecked()).unwrap();
+    assert_eq!(sol.status, Status::Sat);
+    assert_eq!(sol.exit_code(), 10);
+    assert_eq!(sol.warnings, problem.warnings());
+    let json = sol.to_json();
+    assert!(json.contains("\"schema\":1"), "{json}");
+    assert!(json.contains("\"warnings\":[{"), "{json}");
+    assert!(json.contains("\"code\":\"unused_variable\""), "{json}");
+    assert!(json.contains("\"code\":\"tautological_clause\""), "{json}");
+
+    // 3. Problema limpio -> `warnings` vacio (`"warnings":[]`).
+    let clean = Problem::dimacs("p cnf 2 2\n1 2 0\n-1 0\n").unwrap();
+    assert!(clean.warnings().is_empty());
+    let clean_sol = solve(&clean, &unchecked()).unwrap();
+    assert!(clean_sol.warnings.is_empty());
+    assert!(clean_sol.to_json().contains("\"warnings\":[]"), "{}", clean_sol.to_json());
+}

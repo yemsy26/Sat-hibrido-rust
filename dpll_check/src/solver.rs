@@ -21,7 +21,10 @@
 //! traductor queda dentro de lo que hay que creer.
 //!
 //! Se pueden lanzar varias resoluciones a la vez, cada una con sus hilos y sus ficheros.
-use crate::dimacs::{looks_like_wcnf, parse_dimacs_labeled, parse_wcnf, write_dimacs, Formula};
+use crate::dimacs::{
+    analyze_cnf_formula_warnings, looks_like_wcnf, parse_dimacs_detailed, parse_wcnf, write_dimacs, Formula,
+};
+pub use crate::Warning;
 use crate::hybrid::cdcl::{CoreProbeResult, CubeFilter, IncrementalCoreSolver, RecubeConfig, SwarmConfig, SwarmProgress};
 use crate::hybrid::proof::PbProof;
 use crate::hybrid::{self, verify_model, HybridConfig, CongruenceStats, ParityStats, SolveStats, SymmetryStats};
@@ -78,7 +81,19 @@ impl std::fmt::Display for SolveError {
 impl std::error::Error for SolveError {}
 
 fn at_path(path: &Path) -> impl Fn(io::Error) -> SolveError + '_ {
-    move |error| SolveError::Io(format!("{}: {error}", path.display()))
+    move |error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            SolveError::Io(format!(
+                "{}: no se encontro el archivo ({error}). Sugerencia: comprueba que la ruta exista y sea legible",
+                path.display()
+            ))
+        } else {
+            SolveError::Io(format!(
+                "{}: {error}. Sugerencia: verifica los permisos y que la ruta sea accesible",
+                path.display()
+            ))
+        }
+    }
 }
 
 /// Pide la parada desde cualquier hilo. Se puede clonar y compartir.
@@ -120,7 +135,7 @@ fn parse_model_literal(token: &str) -> Option<(u32, bool)> {
 /// Devuelve `(literales_deduplicados, vio_linea_v)` o un mensaje de error si hay tokens
 /// malformados o asignaciones contradictorias.
 pub fn parse_model_literals(text: &str) -> Result<(Vec<i32>, bool), String> {
-    let mut seen: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashMap<u32, (bool, usize)> = std::collections::HashMap::new();
     let mut literals: Vec<i32> = Vec::new();
     let mut saw_v_line = false;
 
@@ -151,21 +166,27 @@ pub fn parse_model_literals(text: &str) -> Result<(Vec<i32>, bool), String> {
         let mut saw_zero = false;
         for tok in body.split_whitespace() {
             if saw_zero {
-                return Err(format!("linea {line_no}: token inesperado tras '0': '{tok}'"));
+                return Err(format!(
+                    "linea {line_no} (modelo): token inesperado '{tok}' tras el terminador '0'. Sugerencia: elimina lo que siga a '0' o inicia otra linea 'v ...'"
+                ));
             }
             if tok == "0" {
                 saw_zero = true;
                 continue;
             }
             let Some((var, val)) = parse_model_literal(tok) else {
-                return Err(format!("linea {line_no}: token de modelo no valido '{tok}'"));
+                return Err(format!(
+                    "linea {line_no} (modelo): token de modelo no valido '{tok}'. Sugerencia: usa literales DIMACS ('1 -2 0') o PB ('x1 -x2 ~x3')"
+                ));
             };
-            if let Some(&prev) = seen.get(&var) {
+            if let Some(&(prev, prev_line)) = seen.get(&var) {
                 if prev != val {
-                    return Err(format!("linea {line_no}: asignacion contradictoria para la variable x{var}"));
+                    return Err(format!(
+                        "linea {line_no} (modelo): asignacion contradictoria para la variable x{var} (ya asignada en linea {prev_line}). Sugerencia: deja una unica asignacion para x{var}"
+                    ));
                 }
             } else {
-                seen.insert(var, val);
+                seen.insert(var, (val, line_no));
                 let signed = var as i32;
                 literals.push(if val { signed } else { -signed });
             }
@@ -194,13 +215,17 @@ fn validate_and_filter_hint(hint: Option<&[i32]>, user_vars: u32) -> Result<Vec<
     let mut out: Vec<i32> = Vec::with_capacity(raw.len());
     for &lit in raw {
         if lit == 0 || lit == i32::MIN {
-            return Err(SolveError::Input(format!("Literal de hint no valido: {lit}")));
+            return Err(SolveError::Input(format!(
+                "Literal de hint no valido: {lit}. Sugerencia: usa literales enteros distintos de 0 entre -2147483647 y 2147483647"
+            )));
         }
         let var = lit.unsigned_abs();
         let val = lit > 0;
         if let Some(&prev) = seen.get(&var) {
             if prev != val {
-                return Err(SolveError::Input(format!("Hint contradictorio para la variable x{var}")));
+                return Err(SolveError::Input(format!(
+                    "Hint contradictorio para la variable x{var} (contiene {var} y -{var}). Sugerencia: elimina uno de los literales opuestos"
+                )));
             }
             continue;
         }
@@ -367,6 +392,8 @@ pub struct Problem {
     labels: Vec<Option<String>>,
     // Metadatos de reglas blandas (WBO / WCNF) cuando el problema contiene restricciones con peso.
     soft: Option<SoftContext>,
+    // Avisos no fatales recopilados al leer o validar el problema.
+    warnings: Vec<Warning>,
     // VeriPB lee el fichero original, no una copia escrita por este programa.
     file: Option<PathBuf>,
 }
@@ -374,9 +401,12 @@ impl Problem {
     /// Clausulas con literales DIMACS: `-3` es la variable 3 negada.
     pub fn cnf(formula: Formula) -> Result<Self, SolveError> {
         if let Some(&bad) = formula.iter().flatten().find(|&&literal| literal == 0 || literal == i32::MIN) {
-            return Err(SolveError::Input(format!("Literal no valido: {bad}")));
+            return Err(SolveError::Input(format!(
+                "Literal no valido: {bad}. Sugerencia: usa enteros distintos de 0 entre -2147483647 y 2147483647"
+            )));
         }
-        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), soft: None, file: None })
+        let warnings = analyze_cnf_formula_warnings(&formula);
+        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), soft: None, warnings, file: None })
     }
     /// Restricciones lineales y objetivo opcional.
     pub fn pb(problem: opb::Problem) -> Result<Self, SolveError> {
@@ -384,22 +414,28 @@ impl Problem {
         let terms = problem.constraints.iter().flat_map(|constraint| &constraint.terms).chain(objective);
         for &(_, literal) in terms {
             if literal == 0 || literal.unsigned_abs() > problem.variables {
-                return Err(SolveError::Input(format!("Literal {literal} fuera de las {} variables", problem.variables)));
+                return Err(SolveError::Input(format!(
+                    "Literal {literal} fuera de las {} variables declaradas. Sugerencia: ajusta `variables` al menos a {} o corrige el literal",
+                    problem.variables,
+                    literal.unsigned_abs().max(1),
+                )));
             }
         }
-        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), soft: None, file: None })
+        let warnings = opb::analyze_pb_warnings(&problem);
+        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), soft: None, warnings, file: None })
     }
     /// Texto en formato DIMACS CNF (con soporte de etiquetas `c @label <nombre>`).
     pub fn dimacs(text: &str) -> Result<Self, SolveError> {
-        let (_, labeled) = parse_dimacs_labeled(text).map_err(SolveError::Input)?;
-        let mut formula = Vec::with_capacity(labeled.len());
-        let mut labels = Vec::with_capacity(labeled.len());
-        for clause in labeled {
+        let parsed = parse_dimacs_detailed(text).map_err(SolveError::Input)?;
+        let mut formula = Vec::with_capacity(parsed.clauses.len());
+        let mut labels = Vec::with_capacity(parsed.clauses.len());
+        for clause in parsed.clauses {
             formula.push(clause.literals);
             labels.push(clause.label);
         }
         let mut problem = Self::cnf(formula)?;
         problem.labels = labels;
+        problem.warnings = parsed.warnings;
         Ok(problem)
     }
     /// Texto en formato OPB o WBO extendido (con `* @label <nombre>`, `[<peso>] ... ;` y `soft: [<peso>] ;`).
@@ -409,6 +445,7 @@ impl Problem {
             opb::compile_wbo_to_pb(&wbo).map_err(SolveError::Input)?;
         let mut problem = Self::pb(pb)?;
         problem.labels = hard_labels;
+        problem.warnings = wbo.warnings;
         if wbo.has_soft {
             let rules = wbo
                 .soft
@@ -491,6 +528,7 @@ impl Problem {
 
         let mut problem = Self::pb(pb)?;
         problem.labels = hard_labels;
+        problem.warnings = wcnf.warnings;
         problem.soft = Some(SoftContext {
             user_variables: wcnf.variables,
             hard_constraints,
@@ -546,6 +584,10 @@ impl Problem {
     /// `true` para instancias DIMACS (`.cnf` o `.wcnf`) cuyo formato de salida natural es `v 1 -2 0`.
     pub fn prefers_dimacs_model(&self) -> bool {
         matches!(self.instance, Instance::Cnf(_)) || self.soft.as_ref().is_some_and(|s| s.dimacs_model)
+    }
+    /// Avisos no fatales detectados durante la lectura o analisis del problema.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
     }
 }
 
@@ -736,6 +778,8 @@ pub struct Solution {
     pub core_minimal: bool,
     /// Reglas blandas incumplidas por el modelo (WBO / WCNF), o `None` si no hay reglas blandas o modelo.
     pub soft_violated: Option<Vec<SoftViolation>>,
+    /// Avisos no fatales detectados durante la lectura o analisis del problema.
+    pub warnings: Vec<Warning>,
     /// El modelo se evaluo contra el problema.
     pub model_checked: bool,
     /// VeriPB acepto la prueba de UNSAT o de optimalidad.
@@ -831,11 +875,12 @@ impl Solution {
             }
             None => "null".to_owned(),
         };
+        let warnings = warnings_to_json(&self.warnings);
         let stats = &self.stats;
         let lns_first_ms = stats.lns_first_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}"));
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"soft_violated\":{soft_violated},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"soft_violated\":{soft_violated},\"warnings\":{warnings},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
             self.model_checked, self.proof_checked, JSON_SCHEMA_VERSION, self.core_minimal, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
@@ -843,6 +888,26 @@ impl Solution {
         );
         out
     }
+}
+
+/// Serializa una lista de [`Warning`] como array JSON (`[]` si esta vacia).
+pub fn warnings_to_json(warnings: &[Warning]) -> String {
+    let mut buf = String::from("[");
+    for (i, w) in warnings.iter().enumerate() {
+        if i > 0 {
+            buf.push(',');
+        }
+        let line = w.line.map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let _ = write!(
+            buf,
+            "{{\"code\":{},\"line\":{line},\"message\":{},\"suggestion\":{}}}",
+            json_string(&w.code),
+            json_string(&w.message),
+            json_string(&w.suggestion),
+        );
+    }
+    buf.push(']');
+    buf
 }
 
 /// Una cadena como literal JSON, comillas incluidas.
@@ -973,6 +1038,7 @@ struct Context<'r> {
     progress: &'r SwarmProgress,
     gauge: &'r Arc<Gauge>,
     cause: &'r AtomicU8,
+    warnings: &'r [Warning],
     started: Instant,
 }
 impl Context<'_> {
@@ -1001,7 +1067,7 @@ impl Context<'_> {
         stats.trace_truncated = self.gauge.truncated.load(Ordering::Relaxed);
         Solution {
             status, model: None, cost: None, lower_bound: None, unsat_core: None, core_labels: None, core_minimal: false,
-            soft_violated: None, model_checked: false, proof_checked: false, halt,
+            soft_violated: None, warnings: self.warnings.to_vec(), model_checked: false, proof_checked: false, halt,
             proof: None, elapsed: self.started.elapsed(), stats,
         }
     }
@@ -1047,7 +1113,9 @@ fn run(problem: &Problem, options: &Options, mut extras: Extras<'_>) -> Result<S
     let gauge = Arc::new(Gauge::default());
     let cause = AtomicU8::new(CAUSE_NONE);
     let cap = options.proof_cap.unwrap_or(if certify { DEFAULT_PROOF_CAP } else { u64::MAX });
-    let context = Context { options, certify, cap, progress: &progress, gauge: &gauge, cause: &cause, started };
+    let context = Context {
+        options, certify, cap, progress: &progress, gauge: &gauge, cause: &cause, warnings: &problem.warnings, started,
+    };
     std::thread::scope(|scope| {
         let (done, finished) = mpsc::channel::<()>();
         let watched = options.timeout.is_some() || options.stop.is_some() || options.on_event.is_some();
@@ -2288,6 +2356,7 @@ mod tests {
             progress: &progress,
             gauge: &gauge,
             cause: &cause,
+            warnings: &[],
             started: Instant::now(),
         };
 

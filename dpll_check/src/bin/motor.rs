@@ -58,7 +58,10 @@
 
 use motor_core::dimacs::{self, Formula};
 use motor_core::opb;
-use motor_core::solver::{self, json_string, Event, Extras, Halt, Problem, SoftViolation, Stats, Status, JSON_SCHEMA_VERSION};
+use motor_core::solver::{
+    self, json_string, warnings_to_json, Event, Extras, Halt, Problem, SoftViolation, Stats, Status, Warning,
+    JSON_SCHEMA_VERSION,
+};
 use motor_core::verifier;
 use motor_core::{gen_erdos, gen_ramsey, gpu_dispatcher, hybrid, ramsey_bench, ramsey_symmetry, symmetry_breaker, trace_bridge};
 use hybrid::cdcl::{CubeFilter, SwarmConfig, SwarmProgress};
@@ -74,7 +77,7 @@ const CHECK_MAX_VIOLATED: usize = 100;
 const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
 const HELP: &str = "motor - Solver SAT/PB/MaxSAT con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
 const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --hint F              Asignacion orientativa parcial o completa (DIMACS o PB)\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb/.wbo/.wcnf, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
-const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones duras de <problema> y evalua su coste objetivo\n(incluyendo penalizaciones de reglas blandas en WBO y WCNF).\nAsocia etiquetas previas `c @label <nombre>` (.cnf/.wcnf) o `* @label <nombre>` (.opb/.wbo).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n[,\"soft_violated\":[...]]}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones duras (ok: true)\n  1   Modelo legible que incumple al menos una restriccion dura (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
+const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones duras de <problema> y evalua su coste objetivo\n(incluyendo penalizaciones de reglas blandas en WBO y WCNF).\nAsocia etiquetas previas `c @label <nombre>` (.cnf/.wcnf) o `* @label <nombre>` (.opb/.wbo).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n[,\"soft_violated\":[...]],\"warnings\":[...]}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones duras (ok: true)\n  1   Modelo legible que incumple al menos una restriccion dura (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
 const GEN_HELP: &str = "Uso:\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]";
 const TRACE_HELP: &str = "Uso: motor trace <formula.cnf> [--route compress|discard|check] [--out F] [--zstd N] [--threads T] [--ring-mib M]";
 const HEADER: &str = "label,mode,workers,cubes_per_worker,share,symmetry,parity,flips,interval,variables,clauses,status,total_ms,parse_ms,symmetry_generators,symmetry_clauses,symmetry_ms,parity_equations,parity_ms,search_ms,decisions,conflicts,restarts,deleted_clauses,reignitions,reignition_flips,reignition_ms,cubes_generated,cubes_started,cubes_unsat,cubes_cancelled,exports,imports,trace_bytes,trace_lines,trace_dominances,trace_deletions,trace_truncated";
@@ -125,11 +128,17 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
         let flag = arguments[index].as_str();
         index += 1;
         let mut value = |name: &str| -> Result<String, String> {
-            let found = arguments.get(index).cloned().ok_or(format!("{name} necesita un valor"))?;
+            let found = arguments.get(index).cloned().ok_or_else(|| {
+                format!("{name} necesita un valor. Sugerencia: indica un valor tras {name} (ejecuta 'motor solve --help')")
+            })?;
             index += 1;
             Ok(found)
         };
-        let number = |text: String| text.parse::<u64>().map_err(|_| format!("Numero no valido: {text}"));
+        let number = |text: String| {
+            text.parse::<u64>().map_err(|_| {
+                format!("Numero no valido '{text}' para {flag}. Sugerencia: indica un entero no negativo (ej. '10')")
+            })
+        };
         match flag {
             "--workers" => options.workers = Some(number(value(flag)?)?.max(1) as usize),
             "--cubes" => options.cubes = number(value(flag)?)?.max(1) as usize,
@@ -173,9 +182,17 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             "--cnf" => options.cnf = Some(value(flag)?),
             "--core" => options.core = true,
             "--hint" => options.hint = Some(value(flag)?),
-            _ if flag.starts_with("--") => return Err(format!("Opcion desconocida: {flag}")),
+            _ if flag.starts_with("--") => {
+                return Err(format!(
+                    "Opcion desconocida: {flag}. Sugerencia: ejecuta 'motor solve --help' para ver las opciones disponibles"
+                ));
+            }
             _ if options.input.is_empty() => options.input = flag.to_owned(),
-            _ => return Err(format!("Sobra el argumento {flag}")),
+            _ => {
+                return Err(format!(
+                    "Sobra el argumento '{flag}'. Sugerencia: pasa un unico archivo de entrada a 'motor solve'"
+                ));
+            }
         }
     }
     if options.input.is_empty() {
@@ -649,6 +666,7 @@ struct CheckReport {
     violated: Vec<CheckViolation>,
     violated_total: usize,
     soft_violated: Option<Vec<SoftViolation>>,
+    warnings: Vec<Warning>,
 }
 
 impl CheckReport {
@@ -695,6 +713,7 @@ impl CheckReport {
             }
             out.push(']');
         }
+        let _ = write!(out, ",\"warnings\":{}", warnings_to_json(&self.warnings));
         out.push('}');
         out
     }
@@ -703,7 +722,10 @@ impl CheckReport {
 fn parse_model_text(text: &str, problem_vars: u32) -> Result<Vec<bool>, String> {
     let (literals, saw_v_line) = solver::parse_model_literals(text)?;
     if problem_vars > 0 && literals.is_empty() && !saw_v_line {
-        return Err("el fichero de modelo no contiene ninguna asignacion".into());
+        return Err(
+            "el fichero de modelo no contiene ninguna asignacion. Sugerencia: añade una linea con literales DIMACS ('v 1 -2 0') o PB ('v x1 -x2')"
+                .into(),
+        );
     }
     let max_var = literals
         .iter()
@@ -718,11 +740,25 @@ fn parse_model_text(text: &str, problem_vars: u32) -> Result<Vec<bool>, String> 
     Ok(assignments)
 }
 
+fn read_input_file(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "{}: no se encontro el archivo ({e}). Sugerencia: comprueba que la ruta exista y sea legible",
+                path.display()
+            )
+        } else {
+            format!(
+                "{}: {e}. Sugerencia: verifica los permisos y que la ruta sea accesible",
+                path.display()
+            )
+        }
+    })
+}
+
 fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport, String> {
-    let problem_text = std::fs::read_to_string(problem_path)
-        .map_err(|e| format!("{}: {e}", problem_path.display()))?;
-    let model_text = std::fs::read_to_string(model_path)
-        .map_err(|e| format!("{}: {e}", model_path.display()))?;
+    let problem_text = read_input_file(problem_path)?;
+    let model_text = read_input_file(model_path)?;
 
     let ext = problem_path.extension().and_then(|e| e.to_str());
     let is_opb_or_wbo = ext.is_some_and(|e| e.eq_ignore_ascii_case("opb") || e.eq_ignore_ascii_case("wbo"));
@@ -776,6 +812,7 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
             violated,
             violated_total,
             soft_violated,
+            warnings: wbo.warnings,
         })
     } else if is_wcnf {
         let wcnf = dimacs::parse_wcnf(&problem_text)
@@ -825,15 +862,16 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
             violated,
             violated_total,
             soft_violated: Some(soft_bad),
+            warnings: wcnf.warnings,
         })
     } else {
-        let (vars, clauses) = dimacs::parse_dimacs_labeled(&problem_text)
+        let parsed = dimacs::parse_dimacs_detailed(&problem_text)
             .map_err(|e| format!("{}: {e}", problem_path.display()))?;
-        let model = parse_model_text(&model_text, vars)
+        let model = parse_model_text(&model_text, parsed.variables)
             .map_err(|e| format!("{}: {e}", model_path.display()))?;
         let mut violated = Vec::new();
         let mut violated_total = 0usize;
-        for (idx, clause) in clauses.iter().enumerate() {
+        for (idx, clause) in parsed.clauses.iter().enumerate() {
             let sat_lits: i128 = clause
                 .literals
                 .iter()
@@ -858,6 +896,7 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
             violated,
             violated_total,
             soft_violated: None,
+            warnings: parsed.warnings,
         })
     }
 }
@@ -885,7 +924,11 @@ fn run_check(arguments: &[String]) -> i32 {
     for arg in arguments {
         match arg.as_str() {
             "--json" => {}
-            flag if flag.starts_with('-') => return fail(format!("Opcion desconocida para check: {flag}")),
+            flag if flag.starts_with('-') => {
+                return fail(format!(
+                    "Opcion desconocida para check: {flag}. Sugerencia: ejecuta 'motor check --help' para ver las opciones disponibles"
+                ));
+            }
             value => positional.push(value),
         }
     }
@@ -957,7 +1000,10 @@ fn dispatch(arguments: &[String]) -> Result<i32, String> {
             match parse_options(rest).and_then(run) {
                 // Quien ha pedido JSON no tiene por que leer stderr para enterarse de un error.
                 Err(error) if rest.iter().any(|argument| argument == "--json") => {
-                    println!("{{\"status\":\"ERROR\",\"error\":{}}}", json_string(&error));
+                    println!(
+                        "{{\"status\":\"ERROR\",\"error\":{},\"schema\":{JSON_SCHEMA_VERSION}}}",
+                        json_string(&error)
+                    );
                     Ok(1)
                 }
                 result => result,

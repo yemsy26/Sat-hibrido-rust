@@ -8,6 +8,7 @@
 // la fuerza bruta. Con objetivo, el optimo es la ultima solucion mas la refutacion de
 // «coste < optimo», que tambien pasa por VeriPB.
 use crate::dimacs::Formula;
+use crate::{Warning, MAX_INPUT_WARNINGS};
 
 // a1 l1 + a2 l2 + ... >= degree, con literales DIMACS y coeficientes de cualquier signo.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +89,156 @@ pub struct WboProblem {
     pub soft: Vec<SoftConstraint>,
     /// `true` si aparecio la cabecera `soft:` o al menos una restriccion blanda `[peso]`.
     pub has_soft: bool,
+    /// Avisos no fatales detectados durante la lectura/analisis (variables sin usar, restricciones triviales, etc.).
+    pub warnings: Vec<Warning>,
+}
+
+fn push_opb_warning(warnings: &mut Vec<Warning>, warning: Warning) {
+    if warnings.len() < MAX_INPUT_WARNINGS {
+        warnings.push(warning);
+    }
+}
+
+/// Calcula el rango exacto `[min_lhs, max_lhs]` en `i128` de `sum c_i * l_i` combinando terminos
+/// sobre la misma variable.
+fn lhs_exact_bounds(terms: &[(i64, i32)]) -> (i128, i128) {
+    if terms.is_empty() {
+        return (0, 0);
+    }
+    let mut grouped: Vec<(u32, i64, bool)> = terms
+        .iter()
+        .map(|&(c, l)| (l.unsigned_abs(), c, l > 0))
+        .collect();
+    grouped.sort_unstable_by_key(|&(v, _, _)| v);
+    let mut min_lhs: i128 = 0;
+    let mut max_lhs: i128 = 0;
+    let mut idx = 0usize;
+    while idx < grouped.len() {
+        let var = grouped[idx].0;
+        let mut c_true: i128 = 0;
+        let mut c_false: i128 = 0;
+        while idx < grouped.len() && grouped[idx].0 == var {
+            let (_, c, pos) = grouped[idx];
+            if pos {
+                c_true = c_true.saturating_add(i128::from(c));
+            } else {
+                c_false = c_false.saturating_add(i128::from(c));
+            }
+            idx += 1;
+        }
+        min_lhs = min_lhs.saturating_add(c_true.min(c_false));
+        max_lhs = max_lhs.saturating_add(c_true.max(c_false));
+    }
+    (min_lhs, max_lhs)
+}
+
+fn check_constraint_triviality(
+    warnings: &mut Vec<Warning>,
+    index: usize,
+    is_soft: bool,
+    line: Option<usize>,
+    terms: &[(i64, i32)],
+    relation: Relation,
+    bound: i64,
+) {
+    let b = i128::from(bound);
+    let (min_lhs, max_lhs) = lhs_exact_bounds(terms);
+    let kind = if is_soft { "restriccion blanda" } else { "restriccion" };
+    let always_sat = match relation {
+        Relation::Ge => min_lhs >= b,
+        Relation::Le => max_lhs <= b,
+        Relation::Eq => min_lhs == b && max_lhs == b,
+    };
+    if always_sat {
+        push_opb_warning(
+            warnings,
+            Warning::new(
+                "trivial_constraint",
+                line,
+                format!("la {kind} #{index} siempre se satisface (rango [{min_lhs}, {max_lhs}] {} {b})", relation.as_str()),
+                "puedes eliminar esta restriccion redundante o revisar el termino independiente",
+            ),
+        );
+        return;
+    }
+    let never_sat = match relation {
+        Relation::Ge => max_lhs < b,
+        Relation::Le => min_lhs > b,
+        Relation::Eq => b < min_lhs || b > max_lhs,
+    };
+    if never_sat {
+        let (code, msg, sug) = if is_soft {
+            (
+                "always_violated_soft",
+                format!("la restriccion blanda #{index} nunca puede satisfacerse (rango [{min_lhs}, {max_lhs}] {} {b})", relation.as_str()),
+                "aporta una penalizacion constante al objetivo; revisa los coeficientes o eliminala si fue accidental",
+            )
+        } else {
+            (
+                "unsatisfiable_constraint",
+                format!("la restriccion #{index} es insatisfacible por si sola (rango [{min_lhs}, {max_lhs}] {} {b})", relation.as_str()),
+                "revisa los signos de los coeficientes y el lado derecho; hace el problema inmediatamente UNSAT",
+            )
+        };
+        push_opb_warning(warnings, Warning::new(code, line, msg, sug));
+    }
+}
+
+/// Detecta avisos no fatales en un [`Problem`] OPB ya construido por API.
+pub fn analyze_pb_warnings(problem: &Problem) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    if let Some(obj) = &problem.objective {
+        if obj.iter().any(|&(c, _)| c == 0) {
+            push_opb_warning(
+                &mut warnings,
+                Warning::new(
+                    "zero_coefficient",
+                    None,
+                    "el objetivo 'min:' contiene terminos con coeficiente 0",
+                    "elimina los terminos con coeficiente 0 para simplificar el problema",
+                ),
+            );
+        }
+    }
+    for (idx, c) in problem.constraints.iter().enumerate() {
+        let cno = idx + 1;
+        if c.terms.iter().any(|&(coeff, _)| coeff == 0) {
+            push_opb_warning(
+                &mut warnings,
+                Warning::new(
+                    "zero_coefficient",
+                    None,
+                    format!("la restriccion #{cno} contiene terminos con coeficiente 0"),
+                    "elimina los terminos con coeficiente 0",
+                ),
+            );
+        }
+        check_constraint_triviality(&mut warnings, cno, false, None, &c.terms, Relation::Ge, c.degree);
+    }
+    warnings
+}
+
+fn parse_opb_declared_vars(raw_line: &str) -> Option<u32> {
+    let body = raw_line.trim_start().strip_prefix('*')?;
+    let mut parts = body.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if let Some(rest) = tok.strip_prefix("#variable=") {
+            if !rest.is_empty() {
+                return rest.parse::<u32>().ok();
+            }
+            return parts.next()?.parse::<u32>().ok();
+        }
+        if tok == "#variable" {
+            let next = parts.next()?;
+            if next == "=" {
+                return parts.next()?.parse::<u32>().ok();
+            }
+            if let Some(rest) = next.strip_prefix('=') {
+                return rest.parse::<u32>().ok();
+            }
+        }
+    }
+    None
 }
 
 fn parse_opb_label_directive(raw_line: &str) -> Option<Option<String>> {
@@ -102,18 +253,25 @@ fn parse_opb_label_directive(raw_line: &str) -> Option<Option<String>> {
 
 /// Divide el texto `.opb` en sentencias terminadas en `;`, asociando a cada una la etiqueta
 /// persistente activa `* @label <nombre>` (vigente hasta encontrar otra etiqueta `@label`;
-/// `None` antes de la primera etiqueta).
-fn tokenize_opb_statements(text: &str) -> Result<Vec<(Vec<(&str, usize)>, Option<String>)>, String> {
+/// `None` antes de la primera etiqueta), y extrayendo opcionalmente `* #variable= <N>`.
+fn tokenize_opb_statements(
+    text: &str,
+) -> Result<(Vec<(Vec<(&str, usize)>, Option<String>)>, Option<(u32, usize)>), String> {
     let mut statements: Vec<(Vec<(&str, usize)>, Option<String>)> = Vec::new();
     let mut current: Vec<(&str, usize)> = Vec::new();
     let mut active_label: Option<String> = None;
     let mut current_label: Option<String> = None;
+    let mut declared_vars: Option<(u32, usize)> = None;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         if raw_line.trim_start().starts_with('*') {
             if let Some(label_update) = parse_opb_label_directive(raw_line) {
                 active_label = label_update;
+            } else if declared_vars.is_none() {
+                if let Some(n) = parse_opb_declared_vars(raw_line) {
+                    declared_vars = Some((n, line_no));
+                }
             }
             continue;
         }
@@ -151,7 +309,7 @@ fn tokenize_opb_statements(text: &str) -> Result<Vec<(Vec<(&str, usize)>, Option
             "termina cada objetivo y cada restriccion con ';'",
         ));
     }
-    Ok(statements)
+    Ok((statements, declared_vars))
 }
 
 fn format_ctx(line: usize, section: &str, message: &str, hint: &str) -> String {
@@ -272,7 +430,7 @@ pub fn parse(text: &str) -> Result<Problem, String> {
 pub fn parse_with_labels(text: &str) -> Result<(Problem, Vec<Option<String>>), String> {
     let mut problem = Problem::default();
     let mut labels: Vec<Option<String>> = Vec::new();
-    let statements = tokenize_opb_statements(text)?;
+    let (statements, _) = tokenize_opb_statements(text)?;
 
     let mut constraint_no = 0usize;
     for (stmt, label) in statements {
@@ -403,10 +561,28 @@ pub fn parse_with_labels(text: &str) -> Result<(Problem, Vec<Option<String>>), S
 /// y las etiquetas persistentes `* @label <nombre>`.
 pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
     let mut problem = WboProblem::default();
-    let statements = tokenize_opb_statements(text)?;
+    let (statements, declared_vars) = tokenize_opb_statements(text)?;
     let mut default_soft_weight: Option<i64> = None;
     let mut saw_soft_header = false;
     let mut constraint_no = 0usize;
+    let mut used_vec: Vec<bool> = match declared_vars {
+        Some((n, _)) if (n as usize) <= 2_000_000 => vec![false; n as usize + 1],
+        _ => Vec::new(),
+    };
+    let mut used_overflow: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut mark_used = |terms: &[(i64, i32)]| {
+        if declared_vars.is_none() {
+            return;
+        }
+        for &(_, lit) in terms {
+            let v = lit.unsigned_abs();
+            if (v as usize) < used_vec.len() {
+                used_vec[v as usize] = true;
+            } else {
+                used_overflow.insert(v);
+            }
+        }
+    };
 
     for (stmt, label) in statements {
         let (first_tok, first_line) = stmt[0];
@@ -432,7 +608,20 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
                 obj_tokens.push((after_min, first_line));
             }
             obj_tokens.extend_from_slice(&stmt[1..]);
-            problem.objective = Some(parse_terms(&obj_tokens, "objetivo min:", &mut problem.variables)?);
+            let obj_terms = parse_terms(&obj_tokens, "objetivo min:", &mut problem.variables)?;
+            if obj_terms.iter().any(|&(c, _)| c == 0) {
+                push_opb_warning(
+                    &mut problem.warnings,
+                    Warning::new(
+                        "zero_coefficient",
+                        Some(first_line),
+                        "el objetivo 'min:' contiene terminos con coeficiente 0",
+                        "elimina los terminos con coeficiente 0 para simplificar el objetivo",
+                    ),
+                );
+            }
+            mark_used(&obj_terms);
+            problem.objective = Some(obj_terms);
             continue;
         }
         if let Some(after_soft) = first_tok.strip_prefix("soft:") {
@@ -630,8 +819,30 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
             }
         };
 
+        if terms.iter().any(|&(c, _)| c == 0) {
+            push_opb_warning(
+                &mut problem.warnings,
+                Warning::new(
+                    "zero_coefficient",
+                    Some(first_line),
+                    format!("la {section} contiene terminos con coeficiente 0"),
+                    "elimina los terminos con coeficiente 0",
+                ),
+            );
+        }
+        mark_used(&terms);
+
         if let Some(weight) = soft_weight {
             let index = problem.soft.len() + 1;
+            check_constraint_triviality(
+                &mut problem.warnings,
+                index,
+                true,
+                Some(first_line),
+                &terms,
+                relation,
+                bound,
+            );
             problem.soft.push(SoftConstraint {
                 index,
                 weight,
@@ -642,6 +853,15 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
             });
         } else {
             let index = problem.hard.len() + 1;
+            check_constraint_triviality(
+                &mut problem.warnings,
+                index,
+                false,
+                Some(first_line),
+                &terms,
+                relation,
+                bound,
+            );
             problem.hard.push(RawConstraint {
                 index,
                 label,
@@ -651,6 +871,60 @@ pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
             });
         }
     }
+
+    if let Some((decl_v, hline)) = declared_vars {
+        if decl_v > 0 {
+            let mut unused_count = 0usize;
+            let mut sample: Vec<u32> = Vec::with_capacity(8);
+            for v in 1..=decl_v {
+                let is_used = if (v as usize) < used_vec.len() {
+                    used_vec[v as usize]
+                } else {
+                    used_overflow.contains(&v)
+                };
+                if !is_used {
+                    unused_count += 1;
+                    if sample.len() < 8 {
+                        sample.push(v);
+                    }
+                }
+            }
+            if unused_count > 0 {
+                let list_str = sample.iter().map(|v| format!("x{v}")).collect::<Vec<_>>().join(", ");
+                let suffix = if unused_count > sample.len() {
+                    format!(" (+{} mas)", unused_count - sample.len())
+                } else {
+                    String::new()
+                };
+                let message = if unused_count == 1 {
+                    format!("1 variable declarada en '* #variable= {decl_v}' no aparece en ninguna restriccion ni objetivo: {list_str}")
+                } else {
+                    format!("{unused_count} variables declaradas en '* #variable= {decl_v}' no aparecen en ninguna restriccion ni objetivo: {list_str}{suffix}")
+                };
+                push_opb_warning(
+                    &mut problem.warnings,
+                    Warning::new(
+                        "unused_variable",
+                        Some(hline),
+                        message,
+                        "elimina las variables no usadas o actualiza el comentario '* #variable= ...'",
+                    ),
+                );
+            }
+        }
+    }
+    if problem.hard.is_empty() && problem.soft.is_empty() && problem.objective.is_none() {
+        push_opb_warning(
+            &mut problem.warnings,
+            Warning::new(
+                "empty_problem",
+                None,
+                "el problema OPB/WBO no contiene restricciones ni objetivo (trivialmente satisfacible)",
+                "añade al menos una restriccion terminada en ';' (ej. '+1 x1 >= 1 ;')",
+            ),
+        );
+    }
+
     Ok(problem)
 }
 
@@ -668,7 +942,7 @@ fn max_deficit_ge(terms: &[(i64, i32)], degree: i64) -> Result<i64, String> {
         return Ok(0);
     }
     i64::try_from(deficit).map_err(|_| {
-        "restriccion blanda con deficit maximo fuera de rango i64 al construir penalizacion".into()
+        "restriccion blanda con deficit maximo fuera de rango i64 al construir penalizacion. Sugerencia: reduce la escala de los coeficientes de la restriccion blanda".into()
     })
 }
 
@@ -676,14 +950,14 @@ fn flip_terms_checked(terms: &[(i64, i32)], bound: i64) -> Result<(Vec<(i64, i32
     let flipped: Result<Vec<(i64, i32)>, String> = terms
         .iter()
         .map(|&(a, l)| {
-            a.checked_neg()
-                .map(|na| (na, l))
-                .ok_or_else(|| "coeficiente fuera de rango al negar (i64::MIN)".to_string())
+            a.checked_neg().map(|na| (na, l)).ok_or_else(|| {
+                "coeficiente fuera de rango al negar (i64::MIN). Sugerencia: reduce la escala de los coeficientes para que quepan en i64 con signo".to_string()
+            })
         })
         .collect();
-    let neg_bound = bound
-        .checked_neg()
-        .ok_or_else(|| "termino independiente fuera de rango al negar (i64::MIN)".to_string())?;
+    let neg_bound = bound.checked_neg().ok_or_else(|| {
+        "termino independiente fuera de rango al negar (i64::MIN). Sugerencia: reduce la escala del termino independiente".to_string()
+    })?;
     Ok((flipped?, neg_bound))
 }
 

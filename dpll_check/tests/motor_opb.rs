@@ -352,7 +352,7 @@ fn opb_parse_errors_propagate_line_constraint_and_hint_in_json() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let line = stdout.trim();
         assert!(line.starts_with("{\"status\":\"ERROR\",\"error\":\""), "{name}: JSON invalido: {line}");
-        assert!(line.ends_with("\"}"), "{name}: JSON mal cerrado: {line}");
+        assert!(line.ends_with(",\"schema\":1}"), "{name}: JSON mal cerrado o sin schema: {line}");
         for needle in expected {
             assert!(line.contains(needle), "{name}: faltaba '{needle}' en {line}");
         }

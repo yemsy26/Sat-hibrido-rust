@@ -724,7 +724,7 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
     assert_eq!(ok_cnf.status.code(), Some(0), "{ok_cnf_out}\n{ok_cnf_err}");
     assert_eq!(
         ok_cnf_out.trim(),
-        "{\"schema\":1,\"ok\":true,\"cost\":null,\"violated\":[],\"violated_total\":0}"
+        "{\"schema\":1,\"ok\":true,\"cost\":null,\"violated\":[],\"violated_total\":0,\"warnings\":[]}"
     );
     let ok_cnf_plain = motor(&["check", &cnf_path, &cnf_model]);
     assert_eq!(ok_cnf_plain.status.code(), Some(0));
@@ -748,7 +748,7 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
     assert_eq!(ok_opb.status.code(), Some(0), "{ok_opb_out}\n{ok_opb_err}");
     assert_eq!(
         ok_opb_out.trim(),
-        "{\"schema\":1,\"ok\":true,\"cost\":2,\"violated\":[],\"violated_total\":0}"
+        "{\"schema\":1,\"ok\":true,\"cost\":2,\"violated\":[],\"violated_total\":0,\"warnings\":[]}"
     );
 
     // 3. OPB con violaciones en =, <= y >=, `null` antes de la primera etiqueta y etiquetas `* @label` persistentes -> codigo 1.
@@ -763,7 +763,7 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
             "{\"index\":1,\"label\":null,\"value\":2,\"op\":\"=\",\"bound\":1},",
             "{\"index\":2,\"label\":\"cap_peso\",\"value\":9,\"op\":\"<=\",\"bound\":6},",
             "{\"index\":3,\"label\":\"cobertura_min\",\"value\":0,\"op\":\">=\",\"bound\":1}",
-            "],\"violated_total\":3}"
+            "],\"violated_total\":3,\"warnings\":[]}"
         )
     );
 
@@ -784,7 +784,7 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
     assert_eq!(fail_cnf.status.code(), Some(1), "{fail_cnf_out}\n{fail_cnf_err}");
     let line = fail_cnf_out.trim();
     assert!(line.starts_with("{\"schema\":1,\"ok\":false,\"cost\":null,\"violated\":["), "{line}");
-    assert!(line.ends_with("],\"violated_total\":135}"), "{line}");
+    assert!(line.ends_with("],\"violated_total\":135,\"warnings\":[]}"), "{line}");
     assert_eq!(line.matches("\"index\":").count(), 100, "violated debe truncarse a 100 elementos: {line}");
     assert!(line.contains("{\"index\":1,\"label\":null,\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
     assert!(line.contains("{\"index\":2,\"label\":\"bloque_a\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
@@ -805,7 +805,7 @@ fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
     let fail_big_opb = motor(&["check", &big_opb_path, &big_opb_model, "--json"]);
     let fail_big_opb_out = text(&fail_big_opb).0;
     assert_eq!(fail_big_opb.status.code(), Some(1));
-    assert!(fail_big_opb_out.trim().ends_with("],\"violated_total\":125}"), "{fail_big_opb_out}");
+    assert!(fail_big_opb_out.trim().ends_with("],\"violated_total\":125,\"warnings\":[]}"), "{fail_big_opb_out}");
     assert_eq!(fail_big_opb_out.matches("\"index\":").count(), 100);
     assert!(fail_big_opb_out.contains("{\"index\":1,\"label\":\"r1\",\"value\":0,\"op\":\">=\",\"bound\":1}"));
 
@@ -976,7 +976,7 @@ fn wbo_soft_constraints_optimum_cost_soft_violated_and_check_consistency() {
     assert_eq!(chk_ok.status.code(), Some(0), "{chk_out}\n{chk_err}");
     assert_eq!(
         chk_out.trim(),
-        format!("{{\"schema\":1,\"ok\":true,\"cost\":13,\"violated\":[],\"violated_total\":0,\"soft_violated\":{expected_soft}}}")
+        format!("{{\"schema\":1,\"ok\":true,\"cost\":13,\"violated\":[],\"violated_total\":0,\"soft_violated\":{expected_soft},\"warnings\":[]}}")
     );
 
     // Modelo que incumple una restriccion dura -> `check` devuelve rc=1, ok=false, pero coste con penalizaciones blandas.
@@ -991,7 +991,7 @@ fn wbo_soft_constraints_optimum_cost_soft_violated_and_check_consistency() {
             "{\"index\":1,\"label\":\"cobertura_dura\",\"value\":0,\"op\":\">=\",\"bound\":1}",
             "],\"violated_total\":1,\"soft_violated\":[",
             "{\"index\":3,\"weight\":6,\"label\":\"pref_default\"}",
-            "]}"
+            "],\"warnings\":[]}"
         )
     );
 
@@ -1016,7 +1016,7 @@ fn wbo_soft_constraints_optimum_cost_soft_violated_and_check_consistency() {
     assert_eq!(chk_zero.status.code(), Some(0));
     assert_eq!(
         text(&chk_zero).0.trim(),
-        "{\"schema\":1,\"ok\":true,\"cost\":0,\"violated\":[],\"violated_total\":0,\"soft_violated\":[]}"
+        "{\"schema\":1,\"ok\":true,\"cost\":0,\"violated\":[],\"violated_total\":0,\"soft_violated\":[],\"warnings\":[]}"
     );
 
     // 3. WBO con restricciones duras contradictorias pese a tener reglas blandas -> rc=20 y `--core` en las duras.
@@ -1082,7 +1082,7 @@ fn wcnf_maxsat2022_and_legacy_optimum_unsat_core_and_check() {
     assert_eq!(chk_ok.status.code(), Some(0), "{chk_out}\n{chk_err}");
     assert_eq!(
         chk_out.trim(),
-        format!("{{\"schema\":1,\"ok\":true,\"cost\":6,\"violated\":[],\"violated_total\":0,\"soft_violated\":{expected_soft}}}")
+        format!("{{\"schema\":1,\"ok\":true,\"cost\":6,\"violated\":[],\"violated_total\":0,\"soft_violated\":{expected_soft},\"warnings\":[]}}")
     );
 
     // Modelo que viola una clausula dura en WCNF -> rc=1, ok=false, coste blando sigue calculado.
@@ -1348,4 +1348,160 @@ fn cli_hint_on_unsat_and_opb_wbo_wcnf_remains_certified_by_veripb() {
     assert_eq!(out_wcnf.status.code(), Some(30), "{wcnf_line}\n{wcnf_err}");
     assert!(wcnf_line.contains("\"proof_checked\":true"), "{wcnf_line}");
     assert!(wcnf_line.contains("\"cost\":6"), "{wcnf_line}");
+}
+
+#[test]
+fn b7_actionable_cnf_hint_and_check_errors_report_line_cause_suggestion_and_schema() {
+    let scratch = Scratch::new("b7_errors");
+
+    // 1. Errores de sintaxis CNF en `solve --json`: rc=1, `"schema":1`, linea, fallo y Sugerencia.
+    let cnf_cases = [
+        (
+            "bad_lit.cnf",
+            "c comentario\np cnf 2 1\n1 foo 0\n",
+            &["linea 3", "clausula #1", "foo", "Sugerencia:"][..],
+        ),
+        (
+            "pb_in_cnf.cnf",
+            "p cnf 2 1\n+1 x1 >= 1 ;\n",
+            &["linea 2", "x1", ".opb", "Sugerencia:"][..],
+        ),
+        (
+            "missing_zero.cnf",
+            "p cnf 3 2\n1 -2 0\n2 3\n",
+            &["linea 3", "clausula #2", "no termina en '0'", "Sugerencia:", "2 3 0"][..],
+        ),
+        (
+            "bad_header_fmt.cnf",
+            "p sat 2 1\n1 2 0\n",
+            &["linea 1", "cabecera", "p sat", "p cnf", "Sugerencia:"][..],
+        ),
+        (
+            "bad_header_vars.cnf",
+            "p cnf abc 1\n1 0\n",
+            &["linea 1", "cabecera", "abc", "Sugerencia:"][..],
+        ),
+        (
+            "header_var_exceeded.cnf",
+            "p cnf 2 1\n1 5 0\n",
+            &["linea 2", "clausula #1", "5", "p cnf 5 1", "Sugerencia:"][..],
+        ),
+    ];
+    for (name, content, needles) in cnf_cases {
+        let path = scratch.file(name, content);
+        let out = motor(&["solve", &path, "--no-verify", "--json"]);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{name}: stdout={stdout} stderr={stderr}");
+        let line = stdout.trim();
+        assert!(line.starts_with("{\"status\":\"ERROR\",\"error\":\""), "{name}: {line}");
+        assert!(line.contains("\"schema\":1"), "{name}: {line}");
+        for needle in needles {
+            assert!(line.contains(needle), "{name}: faltaba '{needle}' en {line}");
+        }
+    }
+
+    // 2. Archivo inexistente y hint invalido/contradictorio en `solve --json` -> rc=1, schema=1, Sugerencia.
+    let valid_cnf = scratch.file("ok.cnf", SAT);
+    let missing_file = scratch.path("no_existe.cnf");
+    let miss_out = motor(&["solve", &missing_file, "--no-verify", "--json"]);
+    assert_eq!(miss_out.status.code(), Some(1));
+    let miss_line = text(&miss_out).0;
+    assert!(miss_line.contains("\"schema\":1"), "{miss_line}");
+    assert!(miss_line.contains("no se encontro el archivo") && miss_line.contains("Sugerencia:"), "{miss_line}");
+
+    let bad_hint = scratch.file("bad_hint.modelo", "v 1 0\nv x2 ~x2\n");
+    let hint_out = motor(&["solve", &valid_cnf, "--no-verify", "--hint", &bad_hint, "--json"]);
+    assert_eq!(hint_out.status.code(), Some(1));
+    let hint_line = text(&hint_out).0;
+    assert!(hint_line.contains("\"schema\":1"), "{hint_line}");
+    assert!(hint_line.contains("linea 2") && hint_line.contains("x2") && hint_line.contains("Sugerencia:"), "{hint_line}");
+
+    // 3. `motor check --json` ante CNF malformado / modelo malformado / falta de archivo -> rc=2, schema=1, Sugerencia.
+    let bad_cnf = scratch.file("check_bad.cnf", "p cnf 2 1\n1 -2\n");
+    let ok_model = scratch.file("ok.modelo", "v 1 -2 0\n");
+    let chk_bad_cnf = motor(&["check", &bad_cnf, &ok_model, "--json"]);
+    assert_eq!(chk_bad_cnf.status.code(), Some(2));
+    let chk_line = text(&chk_bad_cnf).0;
+    assert!(chk_line.contains("\"schema\":1") && chk_line.contains("\"status\":\"ERROR\""), "{chk_line}");
+    assert!(chk_line.contains("linea 2") && chk_line.contains("no termina en '0'") && chk_line.contains("Sugerencia:"), "{chk_line}");
+
+    let bad_model = scratch.file("bad.modelo", "c comentario\nv 1 basura 0\n");
+    let chk_bad_mod = motor(&["check", &valid_cnf, &bad_model, "--json"]);
+    assert_eq!(chk_bad_mod.status.code(), Some(2));
+    let mod_line = text(&chk_bad_mod).0;
+    assert!(mod_line.contains("\"schema\":1") && mod_line.contains("\"status\":\"ERROR\""), "{mod_line}");
+    assert!(mod_line.contains("linea 2") && mod_line.contains("basura") && mod_line.contains("Sugerencia:"), "{mod_line}");
+}
+
+#[test]
+fn b7_warnings_array_in_solve_and_check_json_preserves_verdicts_and_exit_codes() {
+    let scratch = Scratch::new("b7_warnings");
+
+    // 1. CNF SAT con variables declaradas sin usar, desajuste de clausulas y clausula tautologica:
+    //    conserva rc=10 (SAT) y emite `"warnings":[...]` tanto en `solve --json` como en `check --json`.
+    let cnf_warn = scratch.file(
+        "warn_sat.cnf",
+        "p cnf 4 5\n1 2 0\n1 -1 2 0\n-1 2 0\n",
+    );
+    let cnf_model = scratch.path("warn_sat.modelo");
+    let solve_cnf = motor(&["solve", &cnf_warn, "--no-verify", "--model", &cnf_model, "--json"]);
+    let (stdout, stderr) = text(&solve_cnf);
+    assert_eq!(solve_cnf.status.code(), Some(10), "{stdout}\n{stderr}");
+    assert!(stdout.contains("\"schema\":1"), "{stdout}");
+    assert!(stdout.contains("\"status\":\"SAT\""), "{stdout}");
+    assert!(stdout.contains("\"warnings\":["), "{stdout}");
+    assert!(stdout.contains("\"code\":\"tautological_clause\",\"line\":3"), "{stdout}");
+    assert!(stdout.contains("\"code\":\"unused_variable\",\"line\":1"), "{stdout}");
+    assert!(stdout.contains("3, 4"), "{stdout}");
+    assert!(stdout.contains("\"code\":\"clause_count_mismatch\",\"line\":1"), "{stdout}");
+
+    let chk_cnf = motor(&["check", &cnf_warn, &cnf_model, "--json"]);
+    let (chk_out, chk_err) = text(&chk_cnf);
+    assert_eq!(chk_cnf.status.code(), Some(0), "{chk_out}\n{chk_err}");
+    assert!(chk_out.contains("\"schema\":1") && chk_out.contains("\"ok\":true"), "{chk_out}");
+    assert!(chk_out.contains("\"code\":\"unused_variable\",\"line\":1"), "{chk_out}");
+    assert!(chk_out.contains("\"code\":\"tautological_clause\",\"line\":3"), "{chk_out}");
+    assert!(chk_out.contains("\"code\":\"clause_count_mismatch\",\"line\":1"), "{chk_out}");
+
+    // 2. CNF UNSAT por clausula vacia -> conserva rc=20 y reporta `empty_clause` en warnings.
+    let cnf_empty = scratch.file("empty_clause.cnf", "p cnf 2 2\n1 2 0\n0\n");
+    let solve_empty = motor(&["solve", &cnf_empty, "--no-verify", "--json"]);
+    let empty_line = text(&solve_empty).0;
+    assert_eq!(solve_empty.status.code(), Some(20), "{empty_line}");
+    assert!(empty_line.contains("\"status\":\"UNSAT\""), "{empty_line}");
+    assert!(empty_line.contains("\"code\":\"empty_clause\",\"line\":3"), "{empty_line}");
+
+    // 3. OPB con `* #variable=` sin usar, coeficiente 0 y restriccion trivialmente satisfecha:
+    //    conserva rc=30 (OPTIMUM), cost y lower_bound intactos y emite los warnings en solve y check.
+    let opb_warn = scratch.file(
+        "warn.opb",
+        concat!(
+            "* #variable= 4 #constraint= 2\n",
+            "min: +3 x1 +0 x2 +5 x3 ;\n",
+            "+1 x1 +1 x3 >= 1 ;\n",
+            "+1 x1 +1 ~x1 >= 1 ;\n",
+        ),
+    );
+    let opb_model = scratch.path("warn.modelo");
+    let solve_opb = motor(&["solve", &opb_warn, "--no-verify", "--model", &opb_model, "--json"]);
+    let (opb_out, opb_err) = text(&solve_opb);
+    assert_eq!(solve_opb.status.code(), Some(30), "{opb_out}\n{opb_err}");
+    assert!(opb_out.contains("\"schema\":1"), "{opb_out}");
+    assert!(opb_out.contains("\"cost\":3") && opb_out.contains("\"lower_bound\":3"), "{opb_out}");
+    assert!(opb_out.contains("\"code\":\"zero_coefficient\",\"line\":2"), "{opb_out}");
+    assert!(opb_out.contains("\"code\":\"trivial_constraint\",\"line\":4"), "{opb_out}");
+    assert!(opb_out.contains("\"code\":\"unused_variable\",\"line\":1"), "{opb_out}");
+    assert!(opb_out.contains("x4"), "{opb_out}");
+
+    let chk_opb = motor(&["check", &opb_warn, &opb_model, "--json"]);
+    let (chk_opb_out, chk_opb_err) = text(&chk_opb);
+    assert_eq!(chk_opb.status.code(), Some(0), "{chk_opb_out}\n{chk_opb_err}");
+    assert!(chk_opb_out.contains("\"ok\":true") && chk_opb_out.contains("\"cost\":3"), "{chk_opb_out}");
+    assert!(chk_opb_out.contains("\"code\":\"trivial_constraint\",\"line\":4"), "{chk_opb_out}");
+    assert!(chk_opb_out.contains("\"code\":\"unused_variable\",\"line\":1"), "{chk_opb_out}");
+
+    // 4. Formula limpia -> `"warnings":[]`.
+    let clean_out = motor(&["solve", &scratch.file("clean.cnf", SAT), "--no-verify", "--json"]);
+    assert_eq!(clean_out.status.code(), Some(10));
+    assert!(text(&clean_out).0.contains("\"warnings\":[]"), "{}", text(&clean_out).0);
 }
