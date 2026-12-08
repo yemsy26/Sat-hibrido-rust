@@ -649,3 +649,187 @@ fn the_flags_the_opb_route_cannot_honour_are_refused() {
     let output = motor(&["solve", &input, "--no-verify", "--workers", "2"]);
     assert_eq!(output.status.code(), Some(10), "{}", text(&output).1);
 }
+
+#[test]
+fn cli_help_and_version_exit_zero() {
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["solve", "--help"],
+        &["solve", "-h"],
+        &["check", "--help"],
+        &["check", "-h"],
+        &["gen", "--help"],
+        &["trace", "--help"],
+        &["bench", "--help"],
+    ] {
+        let out = motor(args);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: stderr={stderr}");
+        assert!(!stdout.trim().is_empty(), "{args:?}: stdout vacio");
+    }
+    let root_help = text(&motor(&["--help"])).0;
+    assert!(root_help.contains("motor solve"), "{root_help}");
+    assert!(root_help.contains("motor check"), "{root_help}");
+
+    for args in [
+        &["--version"][..],
+        &["-V"],
+        &["solve", "--version"],
+        &["check", "-V"],
+    ] {
+        let out = motor(args);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: stderr={stderr}");
+        assert!(stdout.contains("motor "), "{args:?}: {stdout}");
+        assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
+fn json_output_includes_schema_v1_for_cnf_and_opb() {
+    let scratch = Scratch::new("schema_v1");
+    let cnf_sat = motor(&["solve", &scratch.file("s.cnf", SAT), "--no-verify", "--json"]);
+    assert_eq!(cnf_sat.status.code(), Some(10));
+    let cnf_sat_out = text(&cnf_sat).0;
+    assert!(cnf_sat_out.contains("\"schema\":1"), "{cnf_sat_out}");
+
+    let cnf_unsat = motor(&["solve", &scratch.file("u.cnf", UNSAT), "--no-verify", "--json"]);
+    assert_eq!(cnf_unsat.status.code(), Some(20));
+    let cnf_unsat_out = text(&cnf_unsat).0;
+    assert!(cnf_unsat_out.contains("\"schema\":1"), "{cnf_unsat_out}");
+
+    let opb_opt = motor(&[
+        "solve",
+        &scratch.file("o.opb", "min: +2 x1 +5 x2 ;\n+1 x1 +1 x2 >= 1 ;\n"),
+        "--no-verify",
+        "--json",
+    ]);
+    assert_eq!(opb_opt.status.code(), Some(30));
+    let opb_opt_out = text(&opb_opt).0;
+    assert!(opb_opt_out.contains("\"schema\":1"), "{opb_opt_out}");
+    assert!(opb_opt_out.contains("\"cost\":2"), "{opb_opt_out}");
+}
+
+#[test]
+fn check_subcommand_validates_cnf_and_opb_models_labels_cap_and_exit_codes() {
+    let scratch = Scratch::new("check_cmd");
+
+    // 1. CNF valido producido por `motor solve --model` -> codigo 0.
+    let cnf_path = scratch.file("sat.cnf", SAT);
+    let cnf_model = scratch.path("sat.modelo");
+    assert_eq!(motor(&["solve", &cnf_path, "--no-verify", "--model", &cnf_model]).status.code(), Some(10));
+    let ok_cnf = motor(&["check", &cnf_path, &cnf_model, "--json"]);
+    let (ok_cnf_out, ok_cnf_err) = text(&ok_cnf);
+    assert_eq!(ok_cnf.status.code(), Some(0), "{ok_cnf_out}\n{ok_cnf_err}");
+    assert_eq!(
+        ok_cnf_out.trim(),
+        "{\"schema\":1,\"ok\":true,\"cost\":null,\"violated\":[],\"violated_total\":0}"
+    );
+    let ok_cnf_plain = motor(&["check", &cnf_path, &cnf_model]);
+    assert_eq!(ok_cnf_plain.status.code(), Some(0));
+    assert!(text(&ok_cnf_plain).0.contains("OK"));
+
+    // 2. OPB valido con >=, <= y = producido por `motor solve --model` -> codigo 0 con coste exacto.
+    let opb_text = concat!(
+        "min: +5 x1 +3 x2 +2 x3 ;\n",
+        "* @label cap_peso\n",
+        "+4 x1 +5 x2 <= 6 ;\n",
+        "+1 x1 +1 x2 +1 x3 = 1 ;\n",
+        "* @label cobertura_min\n",
+        "+1 x3 >= 1 ;\n",
+        "+1 x1 +1 x3 >= 1 ;\n",
+    );
+    let opb_path = scratch.file("ok.opb", opb_text);
+    let opb_model = scratch.path("ok.modelo");
+    assert_eq!(motor(&["solve", &opb_path, "--no-verify", "--model", &opb_model]).status.code(), Some(30));
+    let ok_opb = motor(&["check", &opb_path, &opb_model, "--json"]);
+    let (ok_opb_out, ok_opb_err) = text(&ok_opb);
+    assert_eq!(ok_opb.status.code(), Some(0), "{ok_opb_out}\n{ok_opb_err}");
+    assert_eq!(
+        ok_opb_out.trim(),
+        "{\"schema\":1,\"ok\":true,\"cost\":2,\"violated\":[],\"violated_total\":0}"
+    );
+
+    // 3. OPB con violaciones en <=, = y >=, etiquetas `* @label` y `null` cuando falta -> codigo 1.
+    let bad_opb_model = scratch.file("bad_opb.modelo", "v x1 x2 -x3\n");
+    let fail_opb = motor(&["check", &opb_path, &bad_opb_model, "--json"]);
+    let (fail_opb_out, fail_opb_err) = text(&fail_opb);
+    assert_eq!(fail_opb.status.code(), Some(1), "{fail_opb_out}\n{fail_opb_err}");
+    assert_eq!(
+        fail_opb_out.trim(),
+        concat!(
+            "{\"schema\":1,\"ok\":false,\"cost\":8,\"violated\":[",
+            "{\"index\":1,\"label\":\"cap_peso\",\"value\":9,\"op\":\"<=\",\"bound\":6},",
+            "{\"index\":2,\"label\":null,\"value\":2,\"op\":\"=\",\"bound\":1},",
+            "{\"index\":3,\"label\":\"cobertura_min\",\"value\":0,\"op\":\">=\",\"bound\":1}",
+            "],\"violated_total\":3}"
+        )
+    );
+
+    // 4. CNF con 135 clausulas incumplidas, `c @label` y tope estricto de 100 en `violated` -> codigo 1.
+    let mut big_cnf = String::from("p cnf 2 135\n");
+    for i in 1..=135 {
+        if i == 1 {
+            big_cnf.push_str("c @label primera_clausula\n");
+        } else if i == 100 {
+            big_cnf.push_str("c @label centesima\n");
+        }
+        big_cnf.push_str("1 2 0\n");
+    }
+    let big_cnf_path = scratch.file("big.cnf", &big_cnf);
+    let big_cnf_model = scratch.file("big.modelo", "v -1 -2 0\n");
+    let fail_cnf = motor(&["check", &big_cnf_path, &big_cnf_model, "--json"]);
+    let (fail_cnf_out, fail_cnf_err) = text(&fail_cnf);
+    assert_eq!(fail_cnf.status.code(), Some(1), "{fail_cnf_out}\n{fail_cnf_err}");
+    let line = fail_cnf_out.trim();
+    assert!(line.starts_with("{\"schema\":1,\"ok\":false,\"cost\":null,\"violated\":["), "{line}");
+    assert!(line.ends_with("],\"violated_total\":135}"), "{line}");
+    assert_eq!(line.matches("\"index\":").count(), 100, "violated debe truncarse a 100 elementos: {line}");
+    assert!(line.contains("{\"index\":1,\"label\":\"primera_clausula\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
+    assert!(line.contains("{\"index\":2,\"label\":null,\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
+    assert!(line.contains("{\"index\":100,\"label\":\"centesima\",\"value\":0,\"op\":\">=\",\"bound\":1}"), "{line}");
+    assert!(!line.contains("\"index\":101"), "{line}");
+
+    // 5. OPB con 125 restricciones incumplidas -> tope estricto de 100 en `violated` y `violated_total: 125`.
+    let mut big_opb = String::from("min: +1 x1 ;\n");
+    for i in 1..=125 {
+        if i == 1 {
+            big_opb.push_str("* @label r1\n");
+        }
+        big_opb.push_str("+1 x1 >= 1 ;\n");
+    }
+    let big_opb_path = scratch.file("big.opb", &big_opb);
+    let big_opb_model = scratch.file("big_opb.modelo", "v -1 0\n");
+    let fail_big_opb = motor(&["check", &big_opb_path, &big_opb_model, "--json"]);
+    let fail_big_opb_out = text(&fail_big_opb).0;
+    assert_eq!(fail_big_opb.status.code(), Some(1));
+    assert!(fail_big_opb_out.trim().ends_with("],\"violated_total\":125}"), "{fail_big_opb_out}");
+    assert_eq!(fail_big_opb_out.matches("\"index\":").count(), 100);
+    assert!(fail_big_opb_out.contains("{\"index\":1,\"label\":\"r1\",\"value\":0,\"op\":\">=\",\"bound\":1}"));
+
+    // 6. Entradas invalidas, archivos ausentes o argumentos incorrectos -> codigo 2.
+    let invalid_opb = scratch.file("invalido.opb", "max: +1 x1 ;\n+1 x1 >= 1 ;\n");
+    let invalid_cnf = scratch.file("invalido.cnf", "p cnf 2 1\n1 x 0\n");
+    let bad_tok_model = scratch.file("basura.modelo", "v hola mundo 0\n");
+    let contra_model = scratch.file("contra.modelo", "v 1 -1 0\n");
+    let empty_model = scratch.file("vacio.modelo", "c solo comentario\n");
+
+    let missing_prob = scratch.path("no_existe.opb");
+    let missing_mod = scratch.path("no_existe.modelo");
+    for args in [
+        &["check", &missing_prob, &opb_model, "--json"][..],
+        &["check", &missing_prob, &opb_model],
+        &["check", &opb_path, &missing_mod, "--json"],
+        &["check", &invalid_opb, &opb_model, "--json"],
+        &["check", &invalid_cnf, &cnf_model, "--json"],
+        &["check", &opb_path, &bad_tok_model, "--json"],
+        &["check", &cnf_path, &contra_model, "--json"],
+        &["check", &cnf_path, &empty_model, "--json"],
+        &["check", &cnf_path],
+        &["check", &cnf_path, &cnf_model, "--desconocida"],
+    ] {
+        let out = motor(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: out={} err={}", text(&out).0, text(&out).1);
+    }
+}

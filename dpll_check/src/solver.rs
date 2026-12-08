@@ -37,6 +37,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+/// Version estable del esquema JSON emitido por `Solution::to_json` y `motor check --json`.
+pub const JSON_SCHEMA_VERSION: u32 = 1;
+
 // La traza que hay que verificar no puede llenar el disco sin que nadie lo haya pedido.
 const DEFAULT_PROOF_CAP: u64 = 64 << 30;
 const TRACE_RING_BYTES: usize = 64 << 20;
@@ -404,8 +407,8 @@ impl Solution {
         let lns_first_ms = stats.lns_first_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}"));
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
-            self.model_checked, self.proof_checked, self.elapsed.as_secs_f64() * 1000.0,
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
+            self.model_checked, self.proof_checked, JSON_SCHEMA_VERSION, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
             stats.lns_iters, stats.lns_improved, stats.lns_sub_unsat, stats.lns_sub_budget,

@@ -1,6 +1,84 @@
 // Lectura de formulas DIMACS CNF.
 pub type Formula = Vec<Vec<i32>>;
 
+/// Clausula DIMACS junto con la etiqueta opcional proveniente de un comentario `c @label <nombre>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabeledClause {
+    pub literals: Vec<i32>,
+    pub label: Option<String>,
+}
+
+fn parse_label_comment(comment_body: &str) -> Option<String> {
+    let trimmed = comment_body.trim();
+    let rest = trimmed.strip_prefix("@label")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let label = rest.trim();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// Lee una formula DIMACS conservando las etiquetas `c @label <nombre>` previas a cada clausula
+/// y devuelve `(variables, clausulas_etiquetadas)`.
+pub fn parse_dimacs_labeled(text: &str) -> Result<(u32, Vec<LabeledClause>), String> {
+    let mut clauses = Vec::new();
+    let mut current = Vec::new();
+    let mut pending_label: Option<String> = None;
+    let mut current_label: Option<String> = None;
+    let mut variables: u32 = 0;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('%') {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix('c') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                if let Some(label) = parse_label_comment(rest) {
+                    pending_label = Some(label);
+                }
+                continue;
+            }
+        }
+        if trimmed.starts_with('p') {
+            let mut parts = trimmed.split_whitespace();
+            if parts.next() == Some("p") && parts.next() == Some("cnf") {
+                if let Some(Ok(v)) = parts.next().map(str::parse::<u32>) {
+                    variables = variables.max(v);
+                }
+            }
+            pending_label = None;
+            continue;
+        }
+        for token in trimmed.split_whitespace() {
+            if current.is_empty() && current_label.is_none() {
+                current_label = pending_label.take();
+            }
+            let literal: i32 = token.parse().map_err(|_| format!("Literal no valido: {token}"))?;
+            if literal == i32::MIN {
+                return Err(format!("Literal fuera de rango: {token}"));
+            }
+            if literal == 0 {
+                clauses.push(LabeledClause {
+                    literals: std::mem::take(&mut current),
+                    label: current_label.take(),
+                });
+            } else {
+                variables = variables.max(literal.unsigned_abs());
+                current.push(literal);
+            }
+        }
+    }
+    if current.is_empty() {
+        Ok((variables, clauses))
+    } else {
+        Err("La ultima clausula no termina en 0".into())
+    }
+}
+
 // El numero de clausulas de la traza es el de clausulas leidas, no el de la cabecera.
 pub fn parse_dimacs(text: &str) -> Result<Formula, String> {
     let mut formula = Formula::new();

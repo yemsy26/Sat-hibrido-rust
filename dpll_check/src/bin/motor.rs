@@ -56,18 +56,27 @@
 #![deny(unsafe_code)]
 #![deny(warnings)]
 
-use motor_core::dimacs::Formula;
-use motor_core::solver::{self, json_string, Event, Extras, Halt, Problem, Stats, Status};
+use motor_core::dimacs::{self, Formula};
+use motor_core::opb;
+use motor_core::solver::{self, json_string, Event, Extras, Halt, Problem, Stats, Status, JSON_SCHEMA_VERSION};
 use motor_core::verifier;
 use motor_core::{gen_erdos, gen_ramsey, gpu_dispatcher, hybrid, ramsey_bench, ramsey_symmetry, symmetry_breaker, trace_bridge};
 use hybrid::cdcl::{CubeFilter, SwarmConfig, SwarmProgress};
 use hybrid::HybridConfig;
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Uso:\n  motor solve <formula.cnf> [opciones]\n  motor solve <problema.opb> [--timeout S] [--workers K] [--no-verify] [--json] [--cnf F] [--proof F]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header";
+const VERSION: &str = concat!("motor ", env!("CARGO_PKG_VERSION"));
+const CHECK_MAX_VIOLATED: usize = 100;
+const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb> [opciones]\n  motor check <problema.cnf|problema.opb> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
+const HELP: &str = "motor - Solver SAT/PB con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb> [opciones]\n  motor check <problema.cnf|problema.opb> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
+const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
+const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones de <problema> y evalua su coste objetivo en `.opb`.\nAsocia etiquetas previas `c @label <nombre>` (.cnf) o `* @label <nombre>` (.opb).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones (ok: true)\n  1   Modelo legible que incumple al menos una restriccion (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
+const GEN_HELP: &str = "Uso:\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]";
+const TRACE_HELP: &str = "Uso: motor trace <formula.cnf> [--route compress|discard|check] [--out F] [--zstd N] [--threads T] [--ring-mib M]";
 const HEADER: &str = "label,mode,workers,cubes_per_worker,share,symmetry,parity,flips,interval,variables,clauses,status,total_ms,parse_ms,symmetry_generators,symmetry_clauses,symmetry_ms,parity_equations,parity_ms,search_ms,decisions,conflicts,restarts,deleted_clauses,reignitions,reignition_flips,reignition_ms,cubes_generated,cubes_started,cubes_unsat,cubes_cancelled,exports,imports,trace_bytes,trace_lines,trace_dominances,trace_deletions,trace_truncated";
 
 struct Options {
@@ -616,28 +625,339 @@ fn run(options: Options) -> Result<i32, String> {
     }
 }
 
+struct CheckViolation {
+    index: usize,
+    label: Option<String>,
+    value: i128,
+    op: &'static str,
+    bound: i128,
+}
+
+struct CheckReport {
+    ok: bool,
+    cost: Option<i128>,
+    violated: Vec<CheckViolation>,
+    violated_total: usize,
+}
+
+impl CheckReport {
+    fn to_json(&self) -> String {
+        let mut out = String::with_capacity(128 + self.violated.len() * 64);
+        let _ = write!(out, "{{\"schema\":{JSON_SCHEMA_VERSION},\"ok\":{},\"cost\":", self.ok);
+        match self.cost {
+            Some(c) => {
+                let _ = write!(out, "{c}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"violated\":[");
+        for (i, item) in self.violated.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let label = match &item.label {
+                Some(text) => json_string(text),
+                None => "null".to_owned(),
+            };
+            let _ = write!(
+                out,
+                "{{\"index\":{},\"label\":{label},\"value\":{},\"op\":\"{}\",\"bound\":{}}}",
+                item.index, item.value, item.op, item.bound,
+            );
+        }
+        let _ = write!(out, "],\"violated_total\":{}}}", self.violated_total);
+        out
+    }
+}
+
+fn parse_model_literal(token: &str) -> Option<(u32, bool)> {
+    // Formato PB: x1, +x1, -x1, ~x1.
+    if let Some((val, rest)) = token
+        .strip_prefix("-x")
+        .or_else(|| token.strip_prefix("~x"))
+        .map(|r| (false, r))
+        .or_else(|| token.strip_prefix("+x").or_else(|| token.strip_prefix('x')).map(|r| (true, r)))
+    {
+        let id: u32 = rest.parse().ok()?;
+        return (id > 0).then_some((id, val));
+    }
+    // Formato DIMACS: 1, +1, -1 (0 se maneja aparte como terminador).
+    let lit: i32 = token.parse().ok()?;
+    if lit == 0 || lit == i32::MIN {
+        return None;
+    }
+    Some((lit.unsigned_abs(), lit > 0))
+}
+
+fn parse_model_text(text: &str, problem_vars: u32) -> Result<Vec<bool>, String> {
+    let mut assignments: Vec<Option<bool>> = vec![None; problem_vars as usize + 1];
+    let mut saw_v_line = false;
+    let mut count = 0usize;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Ignorar comentarios y cabeceras estandar de salida SAT/PB (`c`, `*`, `s `, `o `).
+        if line.starts_with('*')
+            || line == "c"
+            || line.starts_with("c ")
+            || line.starts_with("c\t")
+            || line.starts_with("s ")
+            || line.starts_with("o ")
+        {
+            continue;
+        }
+        let body = if line == "v" {
+            saw_v_line = true;
+            ""
+        } else if let Some(rest) = line.strip_prefix('v').filter(|r| r.starts_with(char::is_whitespace)) {
+            saw_v_line = true;
+            rest
+        } else {
+            line
+        };
+        let mut saw_zero = false;
+        for tok in body.split_whitespace() {
+            if saw_zero {
+                return Err(format!("linea {line_no}: token inesperado tras '0': '{tok}'"));
+            }
+            if tok == "0" {
+                saw_zero = true;
+                continue;
+            }
+            let Some((var, val)) = parse_model_literal(tok) else {
+                return Err(format!("linea {line_no}: token de modelo no valido '{tok}'"));
+            };
+            let slot = var as usize;
+            if slot >= assignments.len() {
+                assignments.resize(slot + 1, None);
+            }
+            if let Some(prev) = assignments[slot] {
+                if prev != val {
+                    return Err(format!("linea {line_no}: asignacion contradictoria para la variable x{var}"));
+                }
+            } else {
+                assignments[slot] = Some(val);
+            }
+            count += 1;
+        }
+    }
+
+    if problem_vars > 0 && count == 0 && !saw_v_line {
+        return Err("el fichero de modelo no contiene ninguna asignacion".into());
+    }
+    Ok(assignments.into_iter().map(|v| v.unwrap_or(false)).collect())
+}
+
+fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport, String> {
+    let problem_text = std::fs::read_to_string(problem_path)
+        .map_err(|e| format!("{}: {e}", problem_path.display()))?;
+    let model_text = std::fs::read_to_string(model_path)
+        .map_err(|e| format!("{}: {e}", model_path.display()))?;
+
+    let is_opb = problem_path.extension().is_some_and(|ext| ext == "opb");
+    if is_opb {
+        let checked = opb::parse_checked(&problem_text)
+            .map_err(|e| format!("{}: {e}", problem_path.display()))?;
+        let model = parse_model_text(&model_text, checked.variables)
+            .map_err(|e| format!("{}: {e}", model_path.display()))?;
+        let cost = checked.objective.as_deref().map(|obj| opb::evaluate(obj, &model));
+        let mut violated = Vec::new();
+        let mut violated_total = 0usize;
+        for c in &checked.constraints {
+            let val = opb::evaluate(&c.terms, &model);
+            let bound = i128::from(c.bound);
+            if !c.relation.satisfied(val, bound) {
+                violated_total += 1;
+                if violated.len() < CHECK_MAX_VIOLATED {
+                    violated.push(CheckViolation {
+                        index: c.index,
+                        label: c.label.clone(),
+                        value: val,
+                        op: c.relation.as_str(),
+                        bound,
+                    });
+                }
+            }
+        }
+        Ok(CheckReport {
+            ok: violated_total == 0,
+            cost,
+            violated,
+            violated_total,
+        })
+    } else {
+        let (vars, clauses) = dimacs::parse_dimacs_labeled(&problem_text)
+            .map_err(|e| format!("{}: {e}", problem_path.display()))?;
+        let model = parse_model_text(&model_text, vars)
+            .map_err(|e| format!("{}: {e}", model_path.display()))?;
+        let mut violated = Vec::new();
+        let mut violated_total = 0usize;
+        for (idx, clause) in clauses.iter().enumerate() {
+            let sat_lits: i128 = clause
+                .literals
+                .iter()
+                .filter(|&&lit| model.get(lit.unsigned_abs() as usize).copied().unwrap_or(false) == (lit > 0))
+                .count() as i128;
+            if sat_lits < 1 {
+                violated_total += 1;
+                if violated.len() < CHECK_MAX_VIOLATED {
+                    violated.push(CheckViolation {
+                        index: idx + 1,
+                        label: clause.label.clone(),
+                        value: sat_lits,
+                        op: ">=",
+                        bound: 1,
+                    });
+                }
+            }
+        }
+        Ok(CheckReport {
+            ok: violated_total == 0,
+            cost: None,
+            violated,
+            violated_total,
+        })
+    }
+}
+
+fn run_check(arguments: &[String]) -> i32 {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{CHECK_HELP}");
+        return 0;
+    }
+    if arguments.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{VERSION}");
+        return 0;
+    }
+    let json = arguments.iter().any(|a| a == "--json");
+    let fail = |message: String| -> i32 {
+        if json {
+            println!("{{\"schema\":{JSON_SCHEMA_VERSION},\"status\":\"ERROR\",\"error\":{}}}", json_string(&message));
+        } else {
+            eprintln!("{message}");
+        }
+        2
+    };
+
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in arguments {
+        match arg.as_str() {
+            "--json" => {}
+            flag if flag.starts_with('-') => return fail(format!("Opcion desconocida para check: {flag}")),
+            value => positional.push(value),
+        }
+    }
+    if positional.len() != 2 {
+        return fail("Uso: motor check <problema.cnf|problema.opb> <modelo> [--json]".into());
+    }
+
+    let report = match evaluate_check(Path::new(positional[0]), Path::new(positional[1])) {
+        Ok(report) => report,
+        Err(error) => return fail(error),
+    };
+
+    if json {
+        println!("{}", report.to_json());
+    } else if report.ok {
+        match report.cost {
+            Some(cost) => println!("OK cost={cost}"),
+            None => println!("OK"),
+        }
+    } else {
+        match report.cost {
+            Some(cost) => println!("FAIL violated_total={} cost={cost}", report.violated_total),
+            None => println!("FAIL violated_total={}", report.violated_total),
+        }
+        for v in &report.violated {
+            match &v.label {
+                Some(label) => println!("  #{} ({label}): {} {} {}", v.index, v.value, v.op, v.bound),
+                None => println!("  #{}: {} {} {}", v.index, v.value, v.op, v.bound),
+            }
+        }
+        if report.violated_total > report.violated.len() {
+            println!("  ... y {} mas", report.violated_total - report.violated.len());
+        }
+    }
+    if report.ok { 0 } else { 1 }
+}
+
+fn has_flag(arguments: &[String], long: &str, short: &str) -> bool {
+    arguments.iter().any(|a| a == long || a == short)
+}
+
 fn dispatch(arguments: &[String]) -> Result<i32, String> {
     match arguments {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{HELP}");
+            Ok(0)
+        }
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("{VERSION}");
+            Ok(0)
+        }
         [flag] if flag == "--header" => {
             println!("{HEADER}");
             Ok(0)
         }
-        [command, rest @ ..] if command == "solve" => match parse_options(rest).and_then(run) {
-            // Quien ha pedido JSON no tiene por que leer stderr para enterarse de un error.
-            Err(error) if rest.iter().any(|argument| argument == "--json") => {
-                println!("{{\"status\":\"ERROR\",\"error\":{}}}", json_string(&error));
-                Ok(1)
+        [command, rest @ ..] if command == "solve" => {
+            if has_flag(rest, "--help", "-h") {
+                println!("{SOLVE_HELP}");
+                return Ok(0);
             }
-            result => result,
-        },
+            if has_flag(rest, "--version", "-V") {
+                println!("{VERSION}");
+                return Ok(0);
+            }
+            match parse_options(rest).and_then(run) {
+                // Quien ha pedido JSON no tiene por que leer stderr para enterarse de un error.
+                Err(error) if rest.iter().any(|argument| argument == "--json") => {
+                    println!("{{\"status\":\"ERROR\",\"error\":{}}}", json_string(&error));
+                    Ok(1)
+                }
+                result => result,
+            }
+        }
+        [command, rest @ ..] if command == "check" => Ok(run_check(rest)),
+        [command, rest @ ..] if command == "gen" && has_flag(rest, "--help", "-h") => {
+            println!("{GEN_HELP}");
+            Ok(0)
+        }
+        [command, rest @ ..] if command == "gen" && has_flag(rest, "--version", "-V") => {
+            println!("{VERSION}");
+            Ok(0)
+        }
         [command, family, rest @ ..] if command == "gen" && family == "ramsey" => gen_ramsey::run(rest).map(|()| 0),
         [command, family, rest @ ..] if command == "gen" && family == "erdos" => gen_erdos::run(rest).map(|()| 0),
-        [command, rest @ ..] if command == "k43" => k43(rest),
+        [command, rest @ ..] if command == "k43" => {
+            if has_flag(rest, "--version", "-V") {
+                println!("{VERSION}");
+                return Ok(0);
+            }
+            k43(rest)
+        }
         [command, rest @ ..] if command == "bench" => {
+            if has_flag(rest, "--version", "-V") {
+                println!("{VERSION}");
+                return Ok(0);
+            }
             ramsey_bench::run(rest);
             Ok(0)
         }
-        [command, rest @ ..] if command == "trace" => trace_bridge::run(rest),
+        [command, rest @ ..] if command == "trace" => {
+            if has_flag(rest, "--help", "-h") {
+                println!("{TRACE_HELP}");
+                return Ok(0);
+            }
+            if has_flag(rest, "--version", "-V") {
+                println!("{VERSION}");
+                return Ok(0);
+            }
+            trace_bridge::run(rest)
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -648,7 +968,11 @@ fn k43(arguments: &[String]) -> Result<i32, String> {
 }
 
 #[cfg(not(feature = "gpu"))]
-fn k43(_: &[String]) -> Result<i32, String> {
+fn k43(arguments: &[String]) -> Result<i32, String> {
+    if has_flag(arguments, "--help", "-h") {
+        println!("Uso: motor k43 [opciones] (requiere compilar con --features gpu o --features neuro-trt)");
+        return Ok(0);
+    }
     Err("motor k43 necesita la GPU: compila con --features gpu o --features neuro-trt".into())
 }
 

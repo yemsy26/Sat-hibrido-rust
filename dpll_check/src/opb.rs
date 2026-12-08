@@ -23,6 +23,60 @@ pub struct Problem {
     pub constraints: Vec<Constraint>,
 }
 
+/// Operador relacional original de una restriccion `.opb` (sin reescritura ni division de `=`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    Ge,
+    Le,
+    Eq,
+}
+
+impl Relation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ge => ">=",
+            Self::Le => "<=",
+            Self::Eq => "=",
+        }
+    }
+
+    pub fn satisfied(self, value: i128, bound: i128) -> bool {
+        match self {
+            Self::Ge => value >= bound,
+            Self::Le => value <= bound,
+            Self::Eq => value == bound,
+        }
+    }
+}
+
+/// Restriccion `.opb` original con indice 1-based, etiqueta `* @label` opcional y operador sin normalizar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawConstraint {
+    pub index: usize,
+    pub label: Option<String>,
+    pub terms: Vec<(i64, i32)>,
+    pub relation: Relation,
+    pub bound: i64,
+}
+
+/// Problema `.opb` preservando restricciones originales y etiquetas `* @label` para `motor check`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckedProblem {
+    pub variables: u32,
+    pub objective: Option<Vec<(i64, i32)>>,
+    pub constraints: Vec<RawConstraint>,
+}
+
+fn parse_opb_label_comment(raw_line: &str) -> Option<String> {
+    let body = raw_line.trim_start().strip_prefix('*')?.trim();
+    let rest = body.strip_prefix("@label")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let label = rest.trim();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
 fn format_ctx(line: usize, section: &str, message: &str, hint: &str) -> String {
     format!("linea {line} ({section}): {message}. Sugerencia: {hint}")
 }
@@ -282,6 +336,155 @@ pub fn parse(text: &str) -> Result<Problem, String> {
                 ));
             }
         }
+    }
+    Ok(problem)
+}
+
+/// Parsea un fichero `.opb` conservando cada restriccion original (`>=`, `<=`, `=`), su indice
+/// 1-based y la etiqueta previa `* @label <nombre>` si existe, aplicando las mismas reglas de
+/// validacion que [`parse`].
+pub fn parse_checked(text: &str) -> Result<CheckedProblem, String> {
+    let mut problem = CheckedProblem::default();
+    let mut statements: Vec<(Vec<(&str, usize)>, Option<String>)> = Vec::new();
+    let mut current: Vec<(&str, usize)> = Vec::new();
+    let mut pending_label: Option<String> = None;
+    let mut current_label: Option<String> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.trim_start().starts_with('*') {
+            if let Some(label) = parse_opb_label_comment(raw_line) {
+                pending_label = Some(label);
+            }
+            continue;
+        }
+        let mut rest = raw_line;
+        while let Some((before, after)) = rest.split_once(';') {
+            for tok in before.split_whitespace() {
+                if current.is_empty() && current_label.is_none() {
+                    current_label = pending_label.take();
+                }
+                current.push((tok, line_no));
+            }
+            if !current.is_empty() {
+                statements.push((std::mem::take(&mut current), current_label.take()));
+            }
+            rest = after;
+        }
+        for tok in rest.split_whitespace() {
+            if current.is_empty() && current_label.is_none() {
+                current_label = pending_label.take();
+            }
+            current.push((tok, line_no));
+        }
+    }
+    if !current.is_empty() {
+        let last_line = current.last().unwrap().1;
+        let section = if current[0].0.starts_with("min:") || current[0].0.starts_with("max:") {
+            "objetivo".to_string()
+        } else {
+            "ultima restriccion".to_string()
+        };
+        return Err(format_ctx(
+            last_line,
+            &section,
+            "la declaracion no termina en ';'",
+            "termina cada objetivo y cada restriccion con ';'",
+        ));
+    }
+
+    let mut constraint_no = 0usize;
+    for (stmt, label) in statements {
+        let (first_tok, first_line) = stmt[0];
+        if first_tok == "max:" || first_tok.starts_with("max:") {
+            return Err(format_ctx(
+                first_line,
+                "objetivo",
+                "objetivo 'max:' no admitido",
+                "usa 'min:' negando los signos de todos los coeficientes del objetivo",
+            ));
+        }
+        if let Some(after_min) = first_tok.strip_prefix("min:") {
+            if problem.objective.is_some() {
+                return Err(format_ctx(
+                    first_line,
+                    "objetivo min:",
+                    "mas de un objetivo 'min:'",
+                    "deja una sola declaracion 'min:' en el archivo",
+                ));
+            }
+            let mut obj_tokens: Vec<(&str, usize)> = Vec::with_capacity(stmt.len());
+            if !after_min.is_empty() {
+                obj_tokens.push((after_min, first_line));
+            }
+            obj_tokens.extend_from_slice(&stmt[1..]);
+            problem.objective = Some(parse_terms(&obj_tokens, "objetivo min:", &mut problem.variables)?);
+            continue;
+        }
+
+        constraint_no += 1;
+        let section = format!("restriccion #{constraint_no}");
+        let [left @ .., (relation_tok, rel_line), (degree_str, deg_line)] = stmt.as_slice() else {
+            return Err(format_ctx(
+                first_line,
+                &section,
+                "restriccion incompleta",
+                "usa el formato '<coef> x<i> ... >=|<=|= <entero> ;'",
+            ));
+        };
+        let bound: i64 = degree_str.parse().map_err(|_| {
+            format_ctx(
+                *deg_line,
+                &section,
+                &format!("termino independiente no valido '{degree_str}'"),
+                "el lado derecho debe ser un numero entero (ej. '>= 2 ;')",
+            )
+        })?;
+        let terms = parse_terms(left, &section, &mut problem.variables)?;
+        let relation = match *relation_tok {
+            ">=" => Relation::Ge,
+            "<=" => Relation::Le,
+            "=" => Relation::Eq,
+            ">" => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    "relacion estricta '>' no admitida",
+                    &format!("en enteros usa '>=' sumando 1 al lado derecho (ej. '>= {} ;')", bound.saturating_add(1)),
+                ));
+            }
+            "<" => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    "relacion estricta '<' no admitida",
+                    &format!("en enteros usa '<=' restando 1 al lado derecho (ej. '<= {} ;')", bound.saturating_sub(1)),
+                ));
+            }
+            "==" => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    "relacion '==' no admitida",
+                    "en OPB la igualdad se escribe con un solo '='",
+                ));
+            }
+            other => {
+                return Err(format_ctx(
+                    *rel_line,
+                    &section,
+                    &format!("relacion no valida '{other}'"),
+                    "usa unicamente '>=', '<=' o '=' sobre terminos lineales",
+                ));
+            }
+        };
+        problem.constraints.push(RawConstraint {
+            index: constraint_no,
+            label,
+            terms,
+            relation,
+            bound,
+        });
     }
     Ok(problem)
 }
