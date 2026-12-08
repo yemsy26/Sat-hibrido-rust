@@ -1043,6 +1043,7 @@ fn run_pb_cutting_planes(
             handler(&Event::Improved { cost });
         }
     };
+    let lns_seed = options.seed.unwrap_or(0x9e37_79b9_7f4a_7c15);
     let (outcome, cp_stats) = if let Some(trace_path) = trace.as_deref() {
         let sink = Meter {
             sink: TraceFile::create(trace_path).map_err(at_path(trace_path))?,
@@ -1050,11 +1051,12 @@ fn run_pb_cutting_planes(
             cap: context.cap,
         };
         let mut writer = OpbProofWriter::new(sink, problem.constraints.len());
-        let (outcome, cp_stats) = cutting_planes::solve_opb(
+        let (outcome, cp_stats) = cutting_planes::solve_opb_with_seed(
             problem,
             Some(&mut writer),
             Some(&context.progress.stop),
             Some(&mut improved_cb),
+            lns_seed,
         );
         let (refuted, opt_cost) = match &outcome {
             CpOutcome::Unsat => (true, None),
@@ -1065,11 +1067,12 @@ fn run_pb_cutting_planes(
         meter.sink.close().map_err(at_path(trace_path))?;
         (outcome, cp_stats)
     } else {
-        cutting_planes::solve_opb::<Vec<u8>>(
+        cutting_planes::solve_opb_with_seed::<Vec<u8>>(
             problem,
             None,
             Some(&context.progress.stop),
             Some(&mut improved_cb),
+            lns_seed,
         )
     };
     stats.passes = 1;

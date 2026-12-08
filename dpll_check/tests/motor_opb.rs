@@ -818,3 +818,136 @@ fn multi_constraint_set_cover_and_mkp_verify_with_veripb_fast() {
     assert_eq!(motor_core::opb::evaluate(mkp_prob.objective.as_deref().unwrap(), &assign), i128::from(mkp_opt));
     assert!(mkp_elapsed.as_secs_f64() < 10.0, "mkp 50x5 con --verify tardo {:.2}s", mkp_elapsed.as_secs_f64());
 }
+
+#[test]
+fn lns_improves_large_opb_with_more_time_and_is_deterministic_with_seed() {
+    use motor_core::cutting_planes::{self, CpOutcome};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let scratch = Scratch::new("lns_large");
+    let mkp_text = generate_mkp_text(250, 10, 0x4c4e_5325_0010);
+    let prob = motor_core::opb::parse(&mkp_text).unwrap();
+    let obj = prob.objective.as_deref().unwrap();
+    let input = scratch.file("mkp_250x10.opb", &mkp_text);
+
+    // 1. Determinismo exacto con semilla fija (sin depender del reloj de pared):
+    //    detener justo tras la 4.ª mejora y exigir trayectoria, modelo y estadísticas idénticos.
+    let run_until_k_improvements = |seed: u64, target_events: usize| {
+        let stop = AtomicBool::new(false);
+        let mut history: Vec<i128> = Vec::new();
+        let mut cb = |cost: i128| {
+            history.push(cost);
+            if history.len() >= target_events {
+                stop.store(true, Ordering::Release);
+            }
+        };
+        let (outcome, stats) = cutting_planes::solve_opb_with_seed::<Vec<u8>>(
+            &prob,
+            None,
+            Some(&stop),
+            Some(&mut cb),
+            seed,
+        );
+        (outcome, stats, history)
+    };
+
+    let (out_a, stats_a, hist_a) = run_until_k_improvements(0x5eed_0042, 4);
+    let (out_b, stats_b, hist_b) = run_until_k_improvements(0x5eed_0042, 4);
+    assert!(hist_a.len() >= 4, "LNS deberia producir multiples mejoras sucesivas: {hist_a:?}");
+    for w in hist_a.windows(2) {
+        assert!(w[1] < w[0], "costes no estrictamente decrecientes: {hist_a:?}");
+    }
+    assert_eq!(hist_a, hist_b, "trayectoria de mejoras LNS no determinista con semilla fija");
+    assert_eq!(stats_a.conflicts, stats_b.conflicts);
+    assert_eq!(stats_a.decisions, stats_b.decisions);
+    assert_eq!(stats_a.lower_bound, stats_b.lower_bound);
+    match (&out_a, &out_b) {
+        (CpOutcome::Stopped { best: Some((ma, ca)), lower_bound: lba },
+         CpOutcome::Stopped { best: Some((mb, cb)), lower_bound: lbb }) => {
+            assert_eq!(ca, cb);
+            assert_eq!(ma, mb);
+            assert_eq!(lba, lbb);
+            assert!(motor_core::opb::satisfies(&prob, ma));
+            assert_eq!(motor_core::opb::evaluate(obj, ma), *ca);
+        }
+        other => panic!("esperado Stopped con incumbente determinista, obtenido {other:?}"),
+    }
+    let initial_cost = hist_a[0];
+
+    // 2. Progresión CLI con mayor presupuesto de tiempo (1 s vs 4 s) y contrato JSON intacto.
+    let short_out = motor(&["solve", &input, "--no-verify", "--json", "--seed", "42", "--timeout", "1"]);
+    let long_out = motor(&["solve", &input, "--no-verify", "--json", "--seed", "42", "--timeout", "4"]);
+    for (tag, out) in [("1s", &short_out), ("4s", &long_out)] {
+        let code = out.status.code();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(matches!(code, Some(30 | 124)), "{tag}: codigo inesperado {code:?}\n{stdout}\n{stderr}");
+        let last = stdout.lines().last().expect("sin linea JSON");
+        assert!(last.contains("\"model_checked\":true"), "{tag}: {last}");
+        let cost = parse_json_i64_field(last, "cost").expect("sin cost");
+        let lb = parse_json_i64_field(last, "lower_bound").expect("sin lower_bound");
+        assert!(lb <= cost, "{tag}: lower_bound ({lb}) > cost ({cost})");
+        let model = parse_json_model(last);
+        assert_eq!(model.len(), prob.variables as usize);
+        let mut assign = vec![false; prob.variables as usize + 1];
+        for lit in model {
+            assign[lit.unsigned_abs() as usize] = lit > 0;
+        }
+        assert!(motor_core::opb::satisfies(&prob, &assign), "{tag}: modelo no satisface restricciones");
+        assert_eq!(motor_core::opb::evaluate(obj, &assign), i128::from(cost), "{tag}: coste inconsistente");
+    }
+    let short_last = String::from_utf8_lossy(&short_out.stdout);
+    let long_last = String::from_utf8_lossy(&long_out.stdout);
+    let c_short = parse_json_i64_field(short_last.lines().last().unwrap(), "cost").unwrap();
+    let c_long = parse_json_i64_field(long_last.lines().last().unwrap(), "cost").unwrap();
+    let lb_short = parse_json_i64_field(short_last.lines().last().unwrap(), "lower_bound").unwrap();
+    let lb_long = parse_json_i64_field(long_last.lines().last().unwrap(), "lower_bound").unwrap();
+    assert!(c_long <= c_short, "4 s ({c_long}) no deberia empeorar 1 s ({c_short})");
+    assert!(i128::from(c_long) < initial_cost, "LNS en 4 s ({c_long}) debe mejorar el incumbente inicial ({initial_cost})");
+    if long_out.status.code() == Some(124) && short_out.status.code() == Some(124) {
+        assert_eq!(lb_long, lb_short, "LNS nunca debe subir lower_bound en timeout");
+    }
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn lns_improved_solutions_are_certified_by_veripb() {
+    let scratch = Scratch::new("lns_veripb");
+
+    // 1. Cobertura 80x100 con >500 conflictos donde LNS actúa antes de demostrar OPTIMUM certificado.
+    let (sc_text, _, _) = generate_set_cover_text(80, 100, 0x5c80_0100_0003);
+    let sc_prob = motor_core::opb::parse(&sc_text).unwrap();
+    let sc_in = scratch.file("sc_lns_verify.opb", &sc_text);
+    let sc_out = motor(&["solve", &sc_in, "--json", "--seed", "7", "--timeout", "20"]);
+    let sc_stdout = String::from_utf8_lossy(&sc_out.stdout);
+    assert_eq!(sc_out.status.code(), Some(30), "{sc_stdout}\n{}", String::from_utf8_lossy(&sc_out.stderr));
+    let sc_last = sc_stdout.lines().last().unwrap();
+    assert!(sc_last.contains("\"proof_checked\":true"), "{sc_last}");
+    assert!(sc_last.contains("\"model_checked\":true"), "{sc_last}");
+    let sc_cost = parse_json_i64_field(sc_last, "cost").unwrap();
+    assert_eq!(parse_json_i64_field(sc_last, "lower_bound"), Some(sc_cost));
+    let mut assign = vec![false; sc_prob.variables as usize + 1];
+    for lit in parse_json_model(sc_last) {
+        assign[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    assert!(motor_core::opb::satisfies(&sc_prob, &assign));
+
+    // 2. MKP 250x10 con --verify y timeout corto: LNS emite mejoras `soli` y retorna 124 (nunca 30/20 falso).
+    let mkp_text = generate_mkp_text(250, 10, 0x4c4e_5325_0010);
+    let mkp_prob = motor_core::opb::parse(&mkp_text).unwrap();
+    let mkp_in = scratch.file("mkp_lns_verify.opb", &mkp_text);
+    let mkp_out = motor(&["solve", &mkp_in, "--json", "--seed", "7", "--timeout", "3"]);
+    let mkp_stdout = String::from_utf8_lossy(&mkp_out.stdout);
+    assert_eq!(mkp_out.status.code(), Some(124), "{mkp_stdout}\n{}", String::from_utf8_lossy(&mkp_out.stderr));
+    let mkp_last = mkp_stdout.lines().last().unwrap();
+    assert!(mkp_last.contains("\"model_checked\":true"), "{mkp_last}");
+    let cost = parse_json_i64_field(mkp_last, "cost").unwrap();
+    let lb = parse_json_i64_field(mkp_last, "lower_bound").unwrap();
+    assert!(lb <= cost);
+    let mut mkp_assign = vec![false; mkp_prob.variables as usize + 1];
+    for lit in parse_json_model(mkp_last) {
+        mkp_assign[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    assert!(motor_core::opb::satisfies(&mkp_prob, &mkp_assign));
+    assert_eq!(motor_core::opb::evaluate(mkp_prob.objective.as_deref().unwrap(), &mkp_assign), i128::from(cost));
+}

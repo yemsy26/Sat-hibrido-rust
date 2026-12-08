@@ -15,6 +15,15 @@ const NO_REASON: usize = usize::MAX;
 const COEFF_SOFT_CAP: u128 = 1_u128 << 58;
 const INIT_CLEANUP_CONFLICTS: u64 = 2000;
 const PROOF_FLUSH_AT: usize = 192 * 1024;
+const DEFAULT_LNS_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchResult {
+    Sat,
+    Unsat,
+    Stopped,
+    BudgetExceeded,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum PolOp {
@@ -1193,18 +1202,23 @@ impl CpSolver {
         &mut self,
         mut proof: Option<&mut OpbProofWriter<W>>,
         stop: Option<&AtomicBool>,
-    ) -> Option<bool> {
+        conflict_limit: Option<u64>,
+    ) -> SearchResult {
         if self.root_unsat {
-            return Some(false);
+            return SearchResult::Unsat;
         }
+        let target_conflicts = conflict_limit.map(|lim| self.stats.conflicts.saturating_add(lim));
         loop {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                return None;
+                return SearchResult::Stopped;
+            }
+            if target_conflicts.is_some_and(|cap| self.stats.conflicts >= cap) {
+                return SearchResult::BudgetExceeded;
             }
             if let Some(confl) = self.propagate() {
                 self.stats.conflicts += 1;
                 if self.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                    return Some(false);
+                    return SearchResult::Unsat;
                 }
                 continue;
             }
@@ -1219,7 +1233,7 @@ impl CpSolver {
                 self.next_restart = self.stats.conflicts + 100 * v;
             }
             let Some(lit) = self.decide() else {
-                return Some(true);
+                return SearchResult::Sat;
             };
             self.trail_limits.push(self.trail.len());
             self.assign(lit, NO_REASON);
@@ -2796,13 +2810,1727 @@ pub fn objective_lower_bound(problem: &Problem) -> Option<i128> {
     compute_root_lower_bound(&solver, obj_terms, None, None).0
 }
 
+/// Generador pseudoaleatorio determinista (SplitMix64) sin dependencias externas para LNS.
+struct LnsRng(u64);
+
+impl LnsRng {
+    fn new(seed: u64) -> Self {
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        s = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        s = (s ^ (s >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self(s ^ (s >> 31))
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn gen_range(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % bound
+        }
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.gen_range(i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+enum LnsSubOutcome {
+    Improved(Vec<bool>, i128),
+    Unsat,
+    BudgetExceeded,
+    Stopped(Option<(Vec<bool>, i128)>),
+}
+
+/// Motor LNS (Large Neighborhood Search) determinista y aislado para optimización OPB grande.
+///
+/// Jamás modifica las restricciones aprendidas del solver principal ni emite pasos de prueba
+/// dentro de subproblemas restringidos: un `Unsat` o límite de conflictos en un vecindario
+/// nunca concluye optimalidad, ni `UNSAT` global, ni altera `lower_bound`.
+struct LnsEngine {
+    vars: usize,
+    orig_count: usize,
+    obj_coeff: Vec<i128>,
+    /// Restricciones originales en las que aparece cada variable.
+    var_cids: Vec<Vec<usize>>,
+    /// Grupos cortos de igualdad detectados automáticamente (`sum a_i l_i = d`, tamaño 2..=32).
+    eq_groups: Vec<Vec<usize>>,
+    var_eq_group: Vec<Option<usize>>,
+    /// Margen `lhs - degree` de cada restricción original bajo el punto de trabajo actual.
+    margins: Vec<i128>,
+    margins_version: u64,
+    /// Incumbente de trabajo para escape de óptimos locales (ruin-and-recreate / multi-trayectoria);
+    /// jamás se emite a VeriPB ni reemplaza `best` salvo mejora estricta validada.
+    work: Option<(Vec<bool>, i128)>,
+    work_version: u64,
+    work_iters_left: usize,
+    work_stagnant: usize,
+    kick_count: usize,
+    /// Estructuras reutilizables por iteración.
+    var_stamp: Vec<u32>,
+    cid_stamp: Vec<u32>,
+    cur_var_stamp: u32,
+    cur_cid_stamp: u32,
+    var_to_local: Vec<usize>,
+    /// Control adaptativo del tamaño de vecindario (fijar 70%-90%, liberar 10%-30%).
+    free_frac: f64,
+    sub_conflict_budget: u64,
+    stagnant_iters: usize,
+    total_iters: usize,
+    strategy_score: [f64; 4],
+    /// Contador de intentos fallidos recientes por variable (anti-repetición determinista).
+    var_tries: Vec<u32>,
+    /// Variables maestras/activadoras detectadas (`w_0 >= 2 * w_1` en alguna restricción original).
+    master_cids: Vec<Vec<usize>>,
+    rng: LnsRng,
+}
+
+impl LnsEngine {
+    fn new(solver: &CpSolver, orig_count: usize, obj_terms: &[(i64, i32)], seed: u64) -> Self {
+        let vars = solver.vars;
+        let mut obj_coeff = vec![0i128; vars];
+        for &(c, lit) in obj_terms {
+            if c == 0 {
+                continue;
+            }
+            let v = lit.unsigned_abs() as usize - 1;
+            if v >= vars {
+                continue;
+            }
+            let ci = i128::from(c);
+            if lit > 0 {
+                obj_coeff[v] = obj_coeff[v].saturating_add(ci);
+            } else {
+                obj_coeff[v] = obj_coeff[v].saturating_sub(ci);
+            }
+        }
+
+        let mut var_cids = vec![Vec::new(); vars];
+        let mut master_cids = vec![Vec::new(); vars];
+        for cid in 0..orig_count {
+            let c = &solver.constraints[cid];
+            if c.terms.len() >= 3 && c.terms[0].0 >= c.terms[1].0.saturating_mul(2) {
+                let mv = (c.terms[0].1 >> 1) as usize;
+                master_cids[mv].push(cid);
+            }
+            for &(_, lit) in &c.terms {
+                let v = (lit >> 1) as usize;
+                if var_cids[v].last().copied() != Some(cid) {
+                    var_cids[v].push(cid);
+                }
+            }
+        }
+
+        // Detectar pares consecutivos que representan igualdades cortas (`=` en `.opb`).
+        let mut eq_groups: Vec<Vec<usize>> = Vec::new();
+        let mut var_eq_group: Vec<Option<usize>> = vec![None; vars];
+        let mut cid = 0usize;
+        while cid + 1 < orig_count {
+            let a = &solver.constraints[cid];
+            let b = &solver.constraints[cid + 1];
+            let len = a.terms.len();
+            if (2..=32).contains(&len) && b.terms.len() == len {
+                let sum_w = a.terms.iter().try_fold(0u128, |acc, &(w, _)| acc.checked_add(w));
+                if sum_w.is_some_and(|sw| a.degree.checked_add(b.degree) == Some(sw)) {
+                    let mut ta: Vec<(u128, u32)> = a.terms.iter().map(|&(w, l)| (w, l ^ 1)).collect();
+                    let mut tb: Vec<(u128, u32)> = b.terms.clone();
+                    ta.sort_unstable();
+                    tb.sort_unstable();
+                    if ta == tb {
+                        let gid = eq_groups.len();
+                        let mut members: Vec<usize> = a.terms.iter().map(|&(_, l)| (l >> 1) as usize).collect();
+                        members.sort_unstable();
+                        members.dedup();
+                        for &v in &members {
+                            let replace = match var_eq_group[v] {
+                                None => true,
+                                Some(prev) => members.len() < eq_groups[prev].len(),
+                            };
+                            if replace {
+                                var_eq_group[v] = Some(gid);
+                            }
+                        }
+                        eq_groups.push(members);
+                        cid += 2;
+                        continue;
+                    }
+                }
+            }
+            cid += 1;
+        }
+
+        Self {
+            vars,
+            orig_count,
+            obj_coeff,
+            var_cids,
+            eq_groups,
+            var_eq_group,
+            margins: vec![0; orig_count],
+            margins_version: 0,
+            work: None,
+            work_version: 1,
+            work_iters_left: 0,
+            work_stagnant: 0,
+            kick_count: 0,
+            var_stamp: vec![0; vars],
+            cid_stamp: vec![0; orig_count],
+            cur_var_stamp: 0,
+            cur_cid_stamp: 0,
+            var_to_local: vec![usize::MAX; vars],
+            free_frac: if vars >= 600 { 0.10 } else { 0.12 },
+            sub_conflict_budget: 250,
+            stagnant_iters: 0,
+            total_iters: 0,
+            strategy_score: [1.0; 4],
+            var_tries: vec![0; vars],
+            master_cids,
+            rng: LnsRng::new(seed),
+        }
+    }
+
+    fn next_var_stamp(&mut self) -> u32 {
+        self.cur_var_stamp = self.cur_var_stamp.wrapping_add(1);
+        if self.cur_var_stamp == 0 {
+            self.var_stamp.fill(0);
+            self.cur_var_stamp = 1;
+        }
+        self.cur_var_stamp
+    }
+
+    fn next_cid_stamp(&mut self) -> u32 {
+        self.cur_cid_stamp = self.cur_cid_stamp.wrapping_add(1);
+        if self.cur_cid_stamp == 0 {
+            self.cid_stamp.fill(0);
+            self.cur_cid_stamp = 1;
+        }
+        self.cur_cid_stamp
+    }
+
+    fn refresh_margins(&mut self, solver: &CpSolver, ref_model: &[bool], version: u64) {
+        if self.margins_version == version {
+            return;
+        }
+        for cid in 0..self.orig_count {
+            let c = &solver.constraints[cid];
+            let mut lhs: i128 = 0;
+            for &(w, lit) in &c.terms {
+                let v = (lit >> 1) as usize;
+                if ref_model[v + 1] == (lit & 1 == 0) {
+                    lhs = lhs.saturating_add(w as i128);
+                }
+            }
+            self.margins[cid] = lhs.saturating_sub(c.degree as i128);
+        }
+        self.margins_version = version;
+    }
+
+    /// Selecciona la estrategia de vecindario combinando exploración garantizada y peso adaptativo.
+    fn pick_strategy(&mut self) -> usize {
+        self.total_iters += 1;
+        // Rotación garantizada al inicio y periódicamente cada 6 iteraciones.
+        if self.total_iters <= 8 || self.total_iters % 6 == 0 {
+            return (self.total_iters - 1) & 3;
+        }
+        let total: f64 = self.strategy_score.iter().sum();
+        let mut r = self.rng.next_f64() * total;
+        for s in 0..4 {
+            r -= self.strategy_score[s];
+            if r <= 0.0 {
+                return s;
+            }
+        }
+        3
+    }
+
+    /// Añade `v` al vecindario libre y, si pertenece a un grupo de igualdad corto, completa
+    /// socios del grupo para evitar variables libres bloqueadas de antemano.
+    #[allow(clippy::too_many_arguments)]
+    fn add_var_with_closure(
+        &mut self,
+        v: usize,
+        stamp: u32,
+        root_free: &[bool],
+        best: &[bool],
+        dual_cert: Option<&DualCertificate>,
+        freed: &mut Vec<usize>,
+        limit: usize,
+        use_eq_closure: bool,
+    ) {
+        if freed.len() >= limit || !root_free[v] || self.var_stamp[v] == stamp {
+            return;
+        }
+        if use_eq_closure {
+            if let Some(gid) = self.var_eq_group[v] {
+                let glen = self.eq_groups[gid].len();
+                // Si el grupo de igualdad es pequeño, no abrirlo con una sola variable huérfana.
+                if freed.len() + 2 > limit {
+                    return;
+                }
+                self.var_stamp[v] = stamp;
+                freed.push(v);
+                if glen <= 10 {
+                    for idx in 0..glen {
+                        if freed.len() >= limit {
+                            break;
+                        }
+                        let u = self.eq_groups[gid][idx];
+                        if root_free[u] && self.var_stamp[u] != stamp {
+                            self.var_stamp[u] = stamp;
+                            freed.push(u);
+                        }
+                    }
+                } else {
+                    // Grupo grande (ej. asignación con >10 destinos): liberar el valor activo actual
+                    // y una muestra de hasta 5 alternativas prometedoras.
+                    for idx in 0..glen {
+                        if freed.len() >= limit {
+                            break;
+                        }
+                        let u = self.eq_groups[gid][idx];
+                        if root_free[u] && self.var_stamp[u] != stamp && best[u + 1] {
+                            self.var_stamp[u] = stamp;
+                            freed.push(u);
+                        }
+                    }
+                    let mut alts: Vec<(f64, usize)> = Vec::new();
+                    for idx in 0..glen {
+                        let u = self.eq_groups[gid][idx];
+                        if root_free[u] && self.var_stamp[u] != stamp {
+                            let rc_score = dual_cert.map_or(0.0, |c| c.reduced_costs[u].unsigned_abs() as f64);
+                            let obj_s = self.obj_coeff[u] as f64;
+                            let tries_pen = 1.0 + 0.35 * f64::from(self.var_tries[u].min(30));
+                            let key = (rc_score + obj_s.abs() * 0.01 + 1.0) * tries_pen * (0.4 + 1.2 * self.rng.next_f64());
+                            alts.push((key, u));
+                        }
+                    }
+                    alts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(_, u) in alts.iter().take(5) {
+                        if freed.len() >= limit {
+                            break;
+                        }
+                        self.var_stamp[u] = stamp;
+                        freed.push(u);
+                    }
+                }
+                return;
+            }
+        }
+        self.var_stamp[v] = stamp;
+        freed.push(v);
+    }
+
+    fn select_neighborhood(
+        &mut self,
+        strategy: usize,
+        solver: &CpSolver,
+        free_list: &[usize],
+        root_free: &[bool],
+        best: &[bool],
+        dual_cert: Option<&DualCertificate>,
+        target_k: usize,
+        max_k: usize,
+    ) -> Vec<usize> {
+        let stamp = self.next_var_stamp();
+        let mut freed: Vec<usize> = Vec::with_capacity(target_k.min(max_k));
+        let cap = target_k.min(max_k);
+
+        match strategy {
+            // Estrategia 0: frontera LP por rango con temperatura adaptativa y anti-repetición.
+            // Prioriza discrepancias con signo dual (`|rc|` grande) y variables fraccionales (`|rc|` pequeño),
+            // ensanchando la exploración al aumentar `stagnant_iters` para no repetir el mismo núcleo.
+            0 => {
+                let stag = (self.stagnant_iters as f64).min(30.0);
+                let tabu_w = 2.0 + 0.5 * stag;
+                let spread = (cap as f64) * (0.4 + 0.16 * stag);
+                if let Some(cert) = dual_cert {
+                    let mut mismatches: Vec<(u128, usize)> = Vec::new();
+                    let mut matches: Vec<(u128, usize)> = Vec::new();
+                    for &v in free_list {
+                        let rc = cert.reduced_costs[v];
+                        let abs_rc = rc.unsigned_abs();
+                        let mismatch = (rc > 0 && best[v + 1]) || (rc < 0 && !best[v + 1]);
+                        if mismatch {
+                            mismatches.push((abs_rc, v));
+                        } else {
+                            matches.push((abs_rc, v));
+                        }
+                    }
+                    // Orden base exacto por |rc|, luego perturbación por rango + penalización por intentos previos.
+                    mismatches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    matches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut mis_ranked: Vec<(f64, usize)> = mismatches
+                        .iter()
+                        .enumerate()
+                        .map(|(rank, &(_, v))| {
+                            let key = (rank as f64)
+                                + f64::from(self.var_tries[v].min(40)) * (tabu_w * 0.6)
+                                + self.rng.next_f64() * (spread * 0.5).max(4.0);
+                            (key, v)
+                        })
+                        .collect();
+                    let mut mat_ranked: Vec<(f64, usize)> = matches
+                        .iter()
+                        .enumerate()
+                        .map(|(rank, &(_, v))| {
+                            let key = (rank as f64)
+                                + f64::from(self.var_tries[v].min(40)) * tabu_w
+                                + self.rng.next_f64() * spread.max(8.0);
+                            (key, v)
+                        })
+                        .collect();
+                    mis_ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    mat_ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+                    let mis_quota = ((cap * 50) / 100).max(1).min(mis_ranked.len());
+                    for &(_, v) in mis_ranked.iter().take(mis_quota) {
+                        if freed.len() >= cap {
+                            break;
+                        }
+                        self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                    }
+                    for &(_, v) in &mat_ranked {
+                        if freed.len() >= cap {
+                            break;
+                        }
+                        self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                    }
+                    for &(_, v) in mis_ranked.iter().skip(mis_quota) {
+                        if freed.len() >= cap {
+                            break;
+                        }
+                        self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                    }
+                } else {
+                    let mut base_list: Vec<(bool, u128, usize)> = free_list
+                        .iter()
+                        .map(|&v| {
+                            let c = self.obj_coeff[v];
+                            let unfav = (c > 0 && best[v + 1]) || (c < 0 && !best[v + 1]);
+                            (unfav, c.unsigned_abs(), v)
+                        })
+                        .collect();
+                    base_list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+                    let mut ranked: Vec<(f64, usize)> = base_list
+                        .iter()
+                        .enumerate()
+                        .map(|(rank, &(_, _, v))| {
+                            let key = (rank as f64)
+                                + f64::from(self.var_tries[v].min(40)) * tabu_w
+                                + self.rng.next_f64() * spread.max(8.0);
+                            (key, v)
+                        })
+                        .collect();
+                    ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(_, v) in &ranked {
+                        if freed.len() >= cap {
+                            break;
+                        }
+                        self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                    }
+                }
+            }
+
+            // Estrategia 1: expansión acoplada por restricciones compartidas / ajustadas (BFS).
+            1 => {
+                let cstamp = self.next_cid_stamp();
+                let mut queue: Vec<usize> = Vec::with_capacity(64);
+                let mut tight_cids: Vec<usize> = Vec::new();
+                for cid in 0..self.orig_count {
+                    let c = &solver.constraints[cid];
+                    if c.terms.len() <= 1 {
+                        continue;
+                    }
+                    let deg = c.degree.max(1) as f64;
+                    let rel = (self.margins[cid].max(0) as f64) / deg;
+                    if self.margins[cid] <= 0 || rel <= 0.12 {
+                        tight_cids.push(cid);
+                    }
+                }
+                let mut restarts = 0usize;
+                while freed.len() < cap && restarts < 12 {
+                    restarts += 1;
+                    let seed_cid = if !tight_cids.is_empty() && self.rng.gen_range(4) != 0 {
+                        tight_cids[self.rng.gen_range(tight_cids.len())]
+                    } else if self.orig_count > 0 {
+                        self.rng.gen_range(self.orig_count)
+                    } else {
+                        break;
+                    };
+                    if self.cid_stamp[seed_cid] != cstamp {
+                        self.cid_stamp[seed_cid] = cstamp;
+                        queue.push(seed_cid);
+                    }
+                    let mut qhead = 0usize;
+                    while qhead < queue.len() && freed.len() < cap {
+                        let cid = queue[qhead];
+                        qhead += 1;
+                        let c = &solver.constraints[cid];
+                        let prev_len = freed.len();
+                        if c.terms.len() <= cap / 2 + 4 {
+                            let mut local_vars: Vec<usize> = c
+                                .terms
+                                .iter()
+                                .map(|&(_, l)| (l >> 1) as usize)
+                                .filter(|&v| root_free[v] && self.var_stamp[v] != stamp)
+                                .collect();
+                            self.rng.shuffle(&mut local_vars);
+                            for v in local_vars {
+                                if freed.len() >= cap {
+                                    break;
+                                }
+                                self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                            }
+                        } else {
+                            // Restricción densa (p. ej. mochila o capacidad con variable maestra):
+                            // si el término líder domina (`w_0 >= 2 * w_1`), liberarlo primero.
+                            if c.terms.len() >= 2 && c.terms[0].0 >= c.terms[1].0.saturating_mul(2) {
+                                let master_v = (c.terms[0].1 >> 1) as usize;
+                                self.add_var_with_closure(master_v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                            }
+                            let mut cands: Vec<(f64, usize)> = Vec::new();
+                            for &(_, l) in &c.terms {
+                                let v = (l >> 1) as usize;
+                                if root_free[v] && self.var_stamp[v] != stamp {
+                                    let rc_s = dual_cert.map_or(1.0, |dc| (dc.reduced_costs[v].unsigned_abs() as f64) + 1.0);
+                                    cands.push((rc_s * (0.4 + 1.6 * self.rng.next_f64()), v));
+                                }
+                            }
+                            cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                            let take_n = (cap / 2).max(8).min(cap.saturating_sub(freed.len()));
+                            for &(_, v) in cands.iter().take(take_n) {
+                                self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                            }
+                        }
+                        // Encolar restricciones vecinas ajustadas/cortas desde las nuevas variables liberadas.
+                        for idx in prev_len..freed.len() {
+                            let v = freed[idx];
+                            let n_inc = self.var_cids[v].len();
+                            if n_inc == 0 {
+                                continue;
+                            }
+                            let start = self.rng.gen_range(n_inc);
+                            let mut pushed = 0usize;
+                            for step in 0..n_inc.min(8) {
+                                let ncid = self.var_cids[v][(start + step) % n_inc];
+                                if self.cid_stamp[ncid] == cstamp {
+                                    continue;
+                                }
+                                if self.margins[ncid] <= 0 || solver.constraints[ncid].terms.len() <= 32 {
+                                    self.cid_stamp[ncid] = cstamp;
+                                    queue.push(ncid);
+                                    pushed += 1;
+                                    if pushed >= 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Estrategia 2: destrucción guiada por coste desfavorable y TODAS sus restricciones bloqueantes
+            // (con soporte para variables maestras/activadoras cuando `w_0 >= 2 * w_1`).
+            2 => {
+                let mut unfav: Vec<(f64, usize)> = Vec::new();
+                for &v in free_list {
+                    let c = self.obj_coeff[v];
+                    let bad = (c > 0 && best[v + 1]) || (c < 0 && !best[v + 1]);
+                    if bad {
+                        let gain = (c.unsigned_abs() as f64) + 1.0;
+                        let rc_pen = dual_cert.map_or(1.0, |dc| ((dc.reduced_costs[v].unsigned_abs() as f64) + 1.0).powf(0.35));
+                        let tries_pen = 1.0 + 0.5 * f64::from(self.var_tries[v].min(30));
+                        let master_bonus = if !self.master_cids[v].is_empty() { 2.5 } else { 1.0 };
+                        let score = (gain * master_bonus / (rc_pen * tries_pen)) * (0.35 + 1.3 * self.rng.next_f64());
+                        unfav.push((score, v));
+                    }
+                }
+                unfav.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for &(_, v) in &unfav {
+                    if freed.len() >= cap {
+                        break;
+                    }
+                    self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+
+                    // Si `v` es variable maestra activa (p. ej. abrir/cerrar instalación o caja),
+                    // liberar otra variable maestra alternativa y los clientes acoplados para poder reasignarlos.
+                    if !self.master_cids[v].is_empty() {
+                        let mut alt_masters: Vec<usize> = free_list
+                            .iter()
+                            .copied()
+                            .filter(|&u| u != v && !self.master_cids[u].is_empty() && self.var_stamp[u] != stamp)
+                            .collect();
+                        self.rng.shuffle(&mut alt_masters);
+                        let mut active_masters = vec![v];
+                        for m_alt in alt_masters.into_iter().take(2) {
+                            if freed.len() >= cap {
+                                break;
+                            }
+                            self.add_var_with_closure(m_alt, stamp, root_free, best, dual_cert, &mut freed, cap, false);
+                            active_masters.push(m_alt);
+                        }
+                        // Para cada restricción maestra de `v`, liberar clientes activos (`best == true`)
+                        // y sus pares en los otros `active_masters` (y su grupo de igualdad si es corto).
+                        for &mcid in &self.master_cids[v].clone() {
+                            if freed.len() >= cap {
+                                break;
+                            }
+                            let mc = &solver.constraints[mcid];
+                            let mut clients: Vec<usize> = mc
+                                .terms
+                                .iter()
+                                .skip(1)
+                                .map(|&(_, l)| (l >> 1) as usize)
+                                .filter(|&u| root_free[u] && best[u + 1])
+                                .collect();
+                            self.rng.shuffle(&mut clients);
+                            for u in clients {
+                                if freed.len() >= cap {
+                                    break;
+                                }
+                                if let Some(gid) = self.var_eq_group[u] {
+                                    // Liberar `u` y los miembros de su grupo de igualdad que toquen algún `active_masters`.
+                                    self.add_var_with_closure(u, stamp, root_free, best, dual_cert, &mut freed, cap, false);
+                                    for idx in 0..self.eq_groups[gid].len() {
+                                        if freed.len() >= cap {
+                                            break;
+                                        }
+                                        let peer = self.eq_groups[gid][idx];
+                                        if !root_free[peer] || self.var_stamp[peer] == stamp {
+                                            continue;
+                                        }
+                                        let touches_active = self.var_cids[peer].iter().any(|&pcid| {
+                                            let pc = &solver.constraints[pcid];
+                                            pc.terms.first().is_some_and(|&(_, ml)| {
+                                                let mv = (ml >> 1) as usize;
+                                                active_masters.contains(&mv) || self.var_stamp[mv] == stamp
+                                            })
+                                        });
+                                        if touches_active {
+                                            self.var_stamp[peer] = stamp;
+                                            freed.push(peer);
+                                        }
+                                    }
+                                } else {
+                                    self.add_var_with_closure(u, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Buscar TODAS las restricciones originales que bloquean voltear `v` (hasta 16)
+                    // para asegurar que el subproblema disponga de reparación factible en cada una.
+                    let lost_lit = ((v as u32) << 1) | u32::from(!best[v + 1]);
+                    let mut blockers: Vec<usize> = Vec::new();
+                    for &(cid, w) in &solver.occ[lost_lit as usize] {
+                        if cid < self.orig_count && self.margins[cid] < w as i128 {
+                            blockers.push(cid);
+                        }
+                    }
+                    self.rng.shuffle(&mut blockers);
+                    let per_blocker = if blockers.len() >= 6 { 2 } else { 4 };
+                    for cid in blockers.into_iter().take(16) {
+                        if freed.len() >= cap {
+                            break;
+                        }
+                        let bc = &solver.constraints[cid];
+                        if bc.terms.len() >= 2 && bc.terms[0].0 >= bc.terms[1].0.saturating_mul(2) {
+                            let master_v = (bc.terms[0].1 >> 1) as usize;
+                            self.add_var_with_closure(master_v, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                        }
+                        let mut helpers: Vec<(f64, usize)> = Vec::new();
+                        for &(w_u, lit_u) in &bc.terms {
+                            let u = (lit_u >> 1) as usize;
+                            if u == v || !root_free[u] || self.var_stamp[u] == stamp {
+                                continue;
+                            }
+                            let sat = best[u + 1] == (lit_u & 1 == 0);
+                            if !sat {
+                                // Voltear `u` hace verdadero `lit_u` y aporta holgura `w_u` a `cid`.
+                                let delta_cost = if best[u + 1] { -self.obj_coeff[u] } else { self.obj_coeff[u] };
+                                let pen = (delta_cost.max(0) as f64) + 1.0;
+                                let rc_w = dual_cert.map_or(1.0, |dc| (dc.reduced_costs[u].unsigned_abs() as f64) + 1.0);
+                                let tries_pen = 1.0 + 0.3 * f64::from(self.var_tries[u].min(25));
+                                let ratio = (w_u as f64) / (pen * rc_w.powf(0.25) * tries_pen);
+                                helpers.push((ratio * (0.4 + 1.2 * self.rng.next_f64()), u));
+                            }
+                        }
+                        helpers.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        for &(_, u) in helpers.iter().take(per_blocker) {
+                            if freed.len() >= cap {
+                                break;
+                            }
+                            self.add_var_with_closure(u, stamp, root_free, best, dual_cert, &mut freed, cap, true);
+                        }
+                    }
+                }
+            }
+
+            // Estrategia 3: selección aleatoria diversificada (determinista por semilla).
+            _ => {
+                let mut pool = free_list.to_vec();
+                self.rng.shuffle(&mut pool);
+                let use_eq = self.rng.gen_range(4) != 0;
+                for v in pool {
+                    if freed.len() >= cap {
+                        break;
+                    }
+                    self.add_var_with_closure(v, stamp, root_free, best, dual_cert, &mut freed, cap, use_eq);
+                }
+            }
+        }
+
+        // Completar si la estrategia estructural no alcanzó `target_k`.
+        if freed.len() < cap {
+            let mut pool = free_list.to_vec();
+            self.rng.shuffle(&mut pool);
+            for v in pool {
+                if freed.len() >= cap {
+                    break;
+                }
+                if root_free[v] && self.var_stamp[v] != stamp {
+                    self.var_stamp[v] = stamp;
+                    freed.push(v);
+                }
+            }
+        }
+        freed
+    }
+
+    /// Construye la restricción de mejora de objetivo proyectada sobre `freed`:
+    /// `sum_{v in freed} obj_coeff[v] * (best[v+1] - x_v) >= (best_cost - target_cost) + 1`.
+    fn build_projected_obj_cut(
+        &self,
+        freed: &[usize],
+        best: &[bool],
+        best_cost: i128,
+        target_cost: i128,
+    ) -> Option<(Vec<(u128, u32)>, u128)> {
+        let mut rhs = best_cost.checked_sub(target_cost)?.checked_add(1)?;
+        let mut terms: Vec<(u128, u32)> = Vec::with_capacity(freed.len());
+        for (lv, &v) in freed.iter().enumerate() {
+            let c = self.obj_coeff[v];
+            if c == 0 {
+                continue;
+            }
+            let b_val = best[v + 1];
+            let mag = c.unsigned_abs();
+            if c > 0 {
+                let lit = ((lv as u32) << 1) | 1; // ~x_lv
+                if !b_val {
+                    rhs = rhs.checked_add(c)?;
+                }
+                terms.push((mag, lit));
+            } else {
+                let lit = (lv as u32) << 1; // x_lv
+                if b_val {
+                    rhs = rhs.checked_add(i128::try_from(mag).ok()?)?;
+                }
+                terms.push((mag, lit));
+            }
+        }
+        if rhs <= 0 {
+            return Some((Vec::new(), 0));
+        }
+        let deg = rhs as u128;
+        for (w, _) in &mut terms {
+            if *w > deg {
+                *w = deg;
+            }
+        }
+        terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Some((terms, deg))
+    }
+
+    /// Proyecta el corte dual exacto `cert` para `target_cost` sobre las variables `freed`.
+    /// Devuelve `Err(())` si demuestra instantáneamente que el vecindario no puede mejorar `target_cost`.
+    fn build_projected_dual_cut(
+        &self,
+        cert: &DualCertificate,
+        best: &[bool],
+        target_cost: i128,
+    ) -> Result<Option<(Vec<(u128, u32)>, u128)>, ()> {
+        let Ok(denom_i) = i128::try_from(cert.denom) else {
+            return Ok(None);
+        };
+        let Some(d_target) = target_cost.checked_sub(1).and_then(|t| denom_i.checked_mul(t)) else {
+            return Ok(None);
+        };
+        let Some(mut rem_deg) = cert.rhs_base.checked_sub(d_target) else {
+            return Ok(None);
+        };
+        let mut terms: Vec<(u128, u32)> = Vec::new();
+        let mut max_sum: u128 = 0;
+        for (v, &rc) in cert.reduced_costs.iter().enumerate() {
+            if rc == 0 {
+                continue;
+            }
+            let (w, pos) = if rc > 0 { (rc as u128, false) } else { (rc.unsigned_abs(), true) };
+            let lv = self.var_to_local[v];
+            if lv == usize::MAX {
+                if best[v + 1] == pos {
+                    let Some(next) = rem_deg.checked_sub(w as i128) else {
+                        return Ok(None);
+                    };
+                    rem_deg = next;
+                }
+            } else {
+                let sub_lit = ((lv as u32) << 1) | u32::from(!pos);
+                terms.push((w, sub_lit));
+                max_sum = max_sum.saturating_add(w);
+            }
+        }
+        if rem_deg <= 0 {
+            return Ok(None);
+        }
+        let mut deg = rem_deg as u128;
+        if max_sum < deg {
+            return Err(());
+        }
+        if !terms.is_empty() {
+            let mut g = terms[0].0;
+            for &(w, _) in &terms[1..] {
+                g = gcd_u128(g, w);
+                if g == 1 {
+                    break;
+                }
+            }
+            if g > 1 {
+                for (w, _) in &mut terms {
+                    *w /= g;
+                }
+                deg = ceil_div(deg, g);
+            }
+        }
+        for (w, _) in &mut terms {
+            if *w > deg {
+                *w = deg;
+            }
+        }
+        if deg > COEFF_SOFT_CAP {
+            let div = ceil_div(deg, COEFF_SOFT_CAP);
+            for (w, _) in &mut terms {
+                *w = ceil_div(*w, div);
+            }
+            deg = ceil_div(deg, div);
+            for (w, _) in &mut terms {
+                if *w > deg {
+                    *w = deg;
+                }
+            }
+        }
+        terms.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(Some((terms, deg)))
+    }
+
+    /// Pulido voraz rápido 1-flip sobre el modelo completo tras una mejora de LNS,
+    /// validado estrictamente contra `opb::satisfies`.
+    fn polish_full_model(
+        &self,
+        problem: &Problem,
+        solver: &CpSolver,
+        obj_terms: &[(i64, i32)],
+        root_free: &[bool],
+        mut model: Vec<bool>,
+        mut cost: i128,
+    ) -> (Vec<bool>, i128) {
+        let mut margins = vec![0i128; self.orig_count];
+        for cid in 0..self.orig_count {
+            let c = &solver.constraints[cid];
+            let mut lhs: i128 = 0;
+            for &(w, lit) in &c.terms {
+                let v = (lit >> 1) as usize;
+                if model[v + 1] == (lit & 1 == 0) {
+                    lhs = lhs.saturating_add(w as i128);
+                }
+            }
+            margins[cid] = lhs.saturating_sub(c.degree as i128);
+            if margins[cid] < 0 {
+                return (model, cost);
+            }
+        }
+        let mut improved_any = false;
+        let mut cands: Vec<(u128, usize)> = Vec::new();
+        for v in 0..self.vars {
+            if !root_free[v] {
+                continue;
+            }
+            let delta = if model[v + 1] { -self.obj_coeff[v] } else { self.obj_coeff[v] };
+            if delta < 0 {
+                cands.push((delta.unsigned_abs(), v));
+            }
+        }
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, v) in cands {
+            let old_lit = ((v as u32) << 1) | u32::from(!model[v + 1]);
+            let mut ok = true;
+            for &(cid, w) in &solver.occ[old_lit as usize] {
+                if cid < self.orig_count && margins[cid] < w as i128 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let new_lit = old_lit ^ 1;
+            for &(cid, w) in &solver.occ[old_lit as usize] {
+                if cid < self.orig_count {
+                    margins[cid] -= w as i128;
+                }
+            }
+            for &(cid, w) in &solver.occ[new_lit as usize] {
+                if cid < self.orig_count {
+                    margins[cid] += w as i128;
+                }
+            }
+            model[v + 1] = !model[v + 1];
+            improved_any = true;
+        }
+        if improved_any && opb::satisfies(problem, &model) {
+            let new_cost = opb::evaluate(obj_terms, &model);
+            if new_cost < cost {
+                cost = new_cost;
+            }
+        }
+        (model, cost)
+    }
+
+    /// Resuelve un subproblema compacto de LNS sobre las variables `freed` con un presupuesto
+    /// estricto de conflictos en un `CpSolver` completamente aislado (`trace = false`).
+    ///
+    /// Si `min_hamming > 0`, exige una distancia de Hamming mínima respecto a `ref_model` y
+    /// acepta coste `< initial_target` (usado para perturbaciones ruin-and-recreate al estancarse).
+    #[allow(clippy::too_many_arguments)]
+    fn solve_subproblem(
+        &mut self,
+        problem: &Problem,
+        solver: &CpSolver,
+        obj_terms: &[(i64, i32)],
+        dual_cert: Option<&DualCertificate>,
+        root_free: &[bool],
+        freed: &[usize],
+        ref_model: &[bool],
+        ref_cost: i128,
+        initial_target: i128,
+        min_hamming: usize,
+        conflict_budget: u64,
+        stop: Option<&AtomicBool>,
+    ) -> LnsSubOutcome {
+        let k = freed.len();
+        if k == 0 {
+            return LnsSubOutcome::Unsat;
+        }
+        for (lv, &v) in freed.iter().enumerate() {
+            self.var_to_local[v] = lv;
+        }
+
+        // Filtro rápido con el corte dual antes de construir el sub-solver.
+        let dual_proj = if let Some(cert) = dual_cert {
+            match self.build_projected_dual_cut(cert, ref_model, initial_target) {
+                Ok(cut) => cut,
+                Err(()) => {
+                    for &v in freed {
+                        self.var_to_local[v] = usize::MAX;
+                    }
+                    return LnsSubOutcome::Unsat;
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut sub = CpSolver::new(k, false);
+        // Inicializar fases guiadas por signos duales LP o vecindad de `ref_model` (evita saturar capacidades)
+        // y puntuaciones VSIDS priorizando frontera LP / impacto objetivo con diversificación determinista.
+        let use_dual_phase = min_hamming == 0 && dual_cert.is_some() && self.rng.gen_range(3) != 0;
+        let rc_scale = dual_cert.map_or(1.0, |c| (c.denom as f64).max(1.0));
+        for (lv, &v) in freed.iter().enumerate() {
+            let want_true = if min_hamming > 0 {
+                // En perturbación ruin-and-recreate, empujar ~40% de las variables liberadas a voltear.
+                if self.rng.gen_range(5) < 2 { !ref_model[v + 1] } else { ref_model[v + 1] }
+            } else if use_dual_phase {
+                let rc = dual_cert.unwrap().reduced_costs[v];
+                let base = if rc < 0 {
+                    true
+                } else if rc > 0 {
+                    false
+                } else if self.rng.gen_range(2) == 0 {
+                    !ref_model[v + 1]
+                } else {
+                    ref_model[v + 1]
+                };
+                if self.rng.gen_range(10) == 0 { !base } else { base }
+            } else {
+                let fav = self.obj_coeff[v] < 0;
+                if self.rng.gen_range(5) == 0 { fav } else { ref_model[v + 1] }
+            };
+            sub.phases[lv] = u8::from(!want_true);
+            let prio = if let Some(cert) = dual_cert {
+                let norm_rc = (cert.reduced_costs[v].unsigned_abs() as f64) / rc_scale;
+                1.0 / (1.0 + norm_rc)
+            } else {
+                (self.obj_coeff[v].unsigned_abs() as f64).ln_1p() + 1.0
+            };
+            sub.scores[lv] = prio * (0.5 + self.rng.next_f64());
+        }
+
+        // Proyectar únicamente restricciones originales que tocan al menos una variable liberada.
+        let cstamp = self.next_cid_stamp();
+        let mut infeasible = false;
+        'proj: for &v in freed {
+            for &cid in &self.var_cids[v] {
+                if self.cid_stamp[cid] == cstamp {
+                    continue;
+                }
+                self.cid_stamp[cid] = cstamp;
+                let c = &solver.constraints[cid];
+                let mut rem_deg = c.degree as i128;
+                let mut sub_terms: Vec<(u128, u32)> = Vec::new();
+                let mut max_sum: u128 = 0;
+                for &(w, lit) in &c.terms {
+                    let u = (lit >> 1) as usize;
+                    let lv = self.var_to_local[u];
+                    if lv == usize::MAX {
+                        if ref_model[u + 1] == (lit & 1 == 0) {
+                            rem_deg -= w as i128;
+                        }
+                    } else {
+                        let sub_lit = ((lv as u32) << 1) | (lit & 1);
+                        sub_terms.push((w, sub_lit));
+                        max_sum = max_sum.saturating_add(w);
+                    }
+                }
+                if rem_deg <= 0 {
+                    continue;
+                }
+                let deg = rem_deg as u128;
+                if max_sum < deg {
+                    infeasible = true;
+                    break 'proj;
+                }
+                for (w, _) in &mut sub_terms {
+                    if *w > deg {
+                        *w = deg;
+                    }
+                }
+                if sub.add_constraint(sub_terms, deg, 0, false, 1).is_some() {
+                    infeasible = true;
+                    break 'proj;
+                }
+            }
+        }
+
+        if !infeasible {
+            if let Some((obj_terms_sub, obj_deg)) =
+                self.build_projected_obj_cut(freed, ref_model, ref_cost, initial_target)
+            {
+                if obj_deg > 0 && sub.add_constraint(obj_terms_sub, obj_deg, 0, false, 1).is_some() {
+                    infeasible = true;
+                }
+            }
+        }
+        if !infeasible {
+            if let Some((d_terms, d_deg)) = dual_proj {
+                if d_deg > 0 && sub.add_constraint(d_terms, d_deg, 0, false, 1).is_some() {
+                    infeasible = true;
+                }
+            }
+        }
+        if !infeasible && min_hamming > 0 {
+            let h_deg = (min_hamming.min(k)) as u128;
+            let h_terms: Vec<(u128, u32)> = freed
+                .iter()
+                .enumerate()
+                .map(|(lv, &v)| {
+                    // Literal que es 1 si y solo si `x_v != ref_model[v + 1]`.
+                    let flip_lit = ((lv as u32) << 1) | u32::from(ref_model[v + 1]);
+                    (1_u128, flip_lit)
+                })
+                .collect();
+            if sub.add_constraint(h_terms, h_deg, 0, false, 1).is_some() {
+                infeasible = true;
+            }
+        }
+
+        if infeasible || sub.propagate().is_some() {
+            for &v in freed {
+                self.var_to_local[v] = usize::MAX;
+            }
+            return LnsSubOutcome::Unsat;
+        }
+
+        let mut cur_budget = conflict_budget;
+        let max_ext_budget = conflict_budget.saturating_mul(2);
+        let mut sub_best: Option<(Vec<bool>, i128)> = None;
+        let mut cur_target = initial_target;
+        let mut final_res = SearchResult::BudgetExceeded;
+
+        while sub.stats.conflicts < cur_budget {
+            let rem = cur_budget - sub.stats.conflicts;
+            match sub.search::<Vec<u8>>(None, stop, Some(rem)) {
+                SearchResult::Sat => {
+                    let sub_model = sub.extract_model();
+                    let mut full = ref_model.to_vec();
+                    for (lv, &v) in freed.iter().enumerate() {
+                        full[v + 1] = sub_model[lv + 1];
+                    }
+                    // Validación estricta contra TODAS las restricciones originales y objetivo real.
+                    if !opb::satisfies(problem, &full) {
+                        break;
+                    }
+                    let cand_cost = opb::evaluate(obj_terms, &full);
+                    if cand_cost >= cur_target {
+                        break;
+                    }
+                    cur_target = cand_cost;
+                    sub_best = Some((full, cand_cost));
+                    cur_budget = (sub.stats.conflicts + (conflict_budget / 2).max(60)).min(max_ext_budget);
+                    sub.backjump(0);
+                    let Some((o_terms, o_deg)) =
+                        self.build_projected_obj_cut(freed, ref_model, ref_cost, cur_target)
+                    else {
+                        break;
+                    };
+                    if o_deg == 0 || sub.add_constraint(o_terms, o_deg, 0, false, 1).is_some() {
+                        final_res = SearchResult::Unsat;
+                        break;
+                    }
+                    if let Some(cert) = dual_cert {
+                        match self.build_projected_dual_cut(cert, ref_model, cur_target) {
+                            Ok(Some((d_terms, d_deg))) if d_deg > 0 => {
+                                if sub.add_constraint(d_terms, d_deg, 0, false, 1).is_some() {
+                                    final_res = SearchResult::Unsat;
+                                    break;
+                                }
+                            }
+                            Err(()) => {
+                                final_res = SearchResult::Unsat;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if sub.propagate().is_some() {
+                        final_res = SearchResult::Unsat;
+                        break;
+                    }
+                }
+                SearchResult::Unsat => {
+                    final_res = SearchResult::Unsat;
+                    break;
+                }
+                SearchResult::BudgetExceeded => {
+                    final_res = SearchResult::BudgetExceeded;
+                    break;
+                }
+                SearchResult::Stopped => {
+                    for &v in freed {
+                        self.var_to_local[v] = usize::MAX;
+                    }
+                    return LnsSubOutcome::Stopped(sub_best);
+                }
+            }
+        }
+
+        for &v in freed {
+            self.var_to_local[v] = usize::MAX;
+        }
+
+        if let Some((m, c)) = sub_best {
+            let (pm, pc) = self.polish_full_model(problem, solver, obj_terms, root_free, m, c);
+            return LnsSubOutcome::Improved(pm, pc);
+        }
+        match final_res {
+            SearchResult::Unsat => LnsSubOutcome::Unsat,
+            _ => LnsSubOutcome::BudgetExceeded,
+        }
+    }
+
+    /// Genera una trayectoria inicial alternativa factible (respetando fijaciones de nivel 0)
+    /// mediante empaquetado/reparación voraz perturbada deterministamente sobre restricciones originales.
+    #[allow(clippy::too_many_arguments)]
+    fn randomized_primal_restart(
+        &mut self,
+        problem: &Problem,
+        solver: &CpSolver,
+        obj_terms: &[(i64, i32)],
+        dual_cert: Option<&DualCertificate>,
+        free_list: &[usize],
+        root_free: &[bool],
+        best: &(Vec<bool>, i128),
+        stop: Option<&AtomicBool>,
+    ) -> Option<(Vec<bool>, i128)> {
+        let mut assign = vec![false; self.vars];
+        for v in 0..self.vars {
+            if !root_free[v] {
+                assign[v] = solver.vals[v << 1] == 1;
+            } else {
+                // Arranque seguro (lado opuesto al objetivo) para empaquetado/cobertura diversificado.
+                assign[v] = self.obj_coeff[v] >= 0;
+            }
+        }
+        let mut margins = vec![0i128; self.orig_count];
+        let mut violated = 0usize;
+        for cid in 0..self.orig_count {
+            let c = &solver.constraints[cid];
+            let mut lhs: i128 = 0;
+            for &(w, lit) in &c.terms {
+                let v = (lit >> 1) as usize;
+                if assign[v] == (lit & 1 == 0) {
+                    lhs = lhs.saturating_add(w as i128);
+                }
+            }
+            let m = lhs.saturating_sub(c.degree as i128);
+            if m < 0 {
+                violated += 1;
+            }
+            margins[cid] = m;
+        }
+
+        // Si el arranque seguro viola restricciones (ej. igualdades `= 1`), partir de `best`
+        // perturbando un 20%-30% de variables libres y reparar.
+        if violated > 0 {
+            for v in 0..self.vars {
+                assign[v] = best.0[v + 1];
+            }
+            let mut pool = free_list.to_vec();
+            self.rng.shuffle(&mut pool);
+            let ruin_n = ((free_list.len() * (15 + (self.kick_count % 3) * 5)) / 100).clamp(4, 80);
+            for &v in pool.iter().take(ruin_n) {
+                assign[v] = !assign[v];
+            }
+            violated = 0;
+            for cid in 0..self.orig_count {
+                let c = &solver.constraints[cid];
+                let mut lhs: i128 = 0;
+                for &(w, lit) in &c.terms {
+                    let v = (lit >> 1) as usize;
+                    if assign[v] == (lit & 1 == 0) {
+                        lhs = lhs.saturating_add(w as i128);
+                    }
+                }
+                let m = lhs.saturating_sub(c.degree as i128);
+                if m < 0 {
+                    violated += 1;
+                }
+                margins[cid] = m;
+            }
+            // Reparación voraz acotada sobre `0..orig_count`.
+            let max_steps = (self.vars * 2).clamp(64, 600);
+            let mut flips = vec![0u32; self.vars];
+            for step in 0..max_steps {
+                if violated == 0 {
+                    break;
+                }
+                if step & 31 == 0 && stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return None;
+                }
+                let Some((tcid, _)) = margins.iter().enumerate().filter(|&(_, &m)| m < 0).min_by_key(|&(_, &m)| m) else {
+                    break;
+                };
+                let mut best_v: Option<usize> = None;
+                let mut best_s = f64::NEG_INFINITY;
+                for &(_, lit) in &solver.constraints[tcid].terms {
+                    let v = (lit >> 1) as usize;
+                    if !root_free[v] || assign[v] == (lit & 1 == 0) {
+                        continue;
+                    }
+                    let old_lit = ((v as u32) << 1) | u32::from(!assign[v]);
+                    let new_lit = old_lit ^ 1;
+                    let mut gain = 0.0_f64;
+                    for &(cid, w) in &solver.occ[new_lit as usize] {
+                        if cid < self.orig_count && margins[cid] < 0 {
+                            gain += (w as f64).min((-margins[cid]) as f64);
+                        }
+                    }
+                    for &(cid, w) in &solver.occ[old_lit as usize] {
+                        if cid < self.orig_count {
+                            let next = margins[cid].saturating_sub(w as i128);
+                            if next < 0 {
+                                let prev_def = if margins[cid] < 0 { (-margins[cid]) as f64 } else { 0.0 };
+                                gain -= (-next) as f64 - prev_def;
+                            }
+                        }
+                    }
+                    if gain <= 0.0 {
+                        continue;
+                    }
+                    let delta = if assign[v] { -self.obj_coeff[v] } else { self.obj_coeff[v] };
+                    let pen = (delta.max(0) as f64) + 1.0;
+                    let tabu = 1.0 + 0.6 * f64::from(flips[v]);
+                    let s = (gain / (pen * tabu)) * (0.6 + 0.8 * self.rng.next_f64());
+                    if s > best_s {
+                        best_s = s;
+                        best_v = Some(v);
+                    }
+                }
+                let Some(v) = best_v else {
+                    break;
+                };
+                let old_lit = ((v as u32) << 1) | u32::from(!assign[v]);
+                let new_lit = old_lit ^ 1;
+                for &(cid, w) in &solver.occ[old_lit as usize] {
+                    if cid < self.orig_count {
+                        let prev = margins[cid];
+                        let next = prev.saturating_sub(w as i128);
+                        if prev >= 0 && next < 0 {
+                            violated += 1;
+                        }
+                        margins[cid] = next;
+                    }
+                }
+                for &(cid, w) in &solver.occ[new_lit as usize] {
+                    if cid < self.orig_count {
+                        let prev = margins[cid];
+                        let next = prev.saturating_add(w as i128);
+                        if prev < 0 && next >= 0 {
+                            violated -= 1;
+                        }
+                        margins[cid] = next;
+                    }
+                }
+                assign[v] = !assign[v];
+                flips[v] = flips[v].saturating_add(1);
+            }
+            if violated > 0 {
+                return None;
+            }
+        } else {
+            // Arranque seguro factible: ordenar por ratio/signo dual fuertemente perturbado y empaquetar.
+            let mut order: Vec<(f64, usize)> = Vec::with_capacity(free_list.len());
+            for &v in free_list {
+                let gain = self.obj_coeff[v].unsigned_abs() as f64;
+                let fav = self.obj_coeff[v] < 0;
+                let lost_lit = ((v as u32) << 1) | u32::from(fav);
+                let mut usage = 0.0_f64;
+                for &(cid, w) in &solver.occ[lost_lit as usize] {
+                    if cid < self.orig_count {
+                        usage += (w as f64) / (margins[cid].max(1) as f64);
+                    }
+                }
+                let ratio = if gain <= 0.0 {
+                    0.0
+                } else if usage <= 0.0 {
+                    1e9
+                } else {
+                    gain / usage
+                };
+                let dual_boost = match dual_cert {
+                    Some(cert) => {
+                        let rc = cert.reduced_costs[v];
+                        if (rc < 0 && fav) || (rc > 0 && !fav) { 1.4 } else { 0.7 }
+                    }
+                    None => 1.0,
+                };
+                // Ruido amplio para abrir cuencas genuinamente distintas en cada reinicio.
+                let noise = 0.35 + 1.3 * self.rng.next_f64();
+                order.push((ratio * dual_boost * noise, v));
+            }
+            order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            // Dos pasadas: la primera omite aleatoriamente ~18% de candidatos para diversificar el núcleo.
+            for pass in 0..2 {
+                for &(_, v) in &order {
+                    if pass == 0 && self.rng.gen_range(6) == 0 {
+                        continue;
+                    }
+                    let delta = if assign[v] { -self.obj_coeff[v] } else { self.obj_coeff[v] };
+                    if delta >= 0 {
+                        continue;
+                    }
+                    let old_lit = ((v as u32) << 1) | u32::from(!assign[v]);
+                    let mut ok = true;
+                    for &(cid, w) in &solver.occ[old_lit as usize] {
+                        if cid < self.orig_count && margins[cid] < w as i128 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let new_lit = old_lit ^ 1;
+                    for &(cid, w) in &solver.occ[old_lit as usize] {
+                        if cid < self.orig_count {
+                            margins[cid] -= w as i128;
+                        }
+                    }
+                    for &(cid, w) in &solver.occ[new_lit as usize] {
+                        if cid < self.orig_count {
+                            margins[cid] += w as i128;
+                        }
+                    }
+                    assign[v] = !assign[v];
+                }
+            }
+        }
+
+        let mut model = vec![false; self.vars + 1];
+        model[1..=self.vars].copy_from_slice(&assign);
+        if !opb::satisfies(problem, &model) {
+            return None;
+        }
+        let cost = opb::evaluate(obj_terms, &model);
+        // Pulido rápido 1-flip sobre el reinicio antes de empezar LNS.
+        let (pm, pc) = self.polish_full_model(problem, solver, obj_terms, root_free, model, cost);
+        if opb::satisfies(problem, &pm) {
+            Some((pm, pc))
+        } else {
+            None
+        }
+    }
+
+    /// Intenta abrir una cuenca nueva tras estancamiento: alterna reinicio primal perturbado
+    /// (rápido, abre cuencas completamente independientes) y kick exacto por distancia de Hamming.
+    #[allow(clippy::too_many_arguments)]
+    fn try_kick_basin(
+        &mut self,
+        problem: &Problem,
+        solver: &CpSolver,
+        obj_terms: &[(i64, i32)],
+        dual_cert: Option<&DualCertificate>,
+        free_list: &[usize],
+        root_free: &[bool],
+        best: &(Vec<bool>, i128),
+        min_k: usize,
+        max_k: usize,
+        stop: Option<&AtomicBool>,
+    ) -> (Option<(Vec<bool>, i128)>, bool) {
+        self.kick_count += 1;
+
+        // En 2 de cada 3 escapes, probar primero un reinicio primal perturbado independiente.
+        if self.kick_count % 3 != 0 {
+            if let Some((m, c)) = self.randomized_primal_restart(
+                problem, solver, obj_terms, dual_cert, free_list, root_free, best, stop,
+            ) {
+                if c < best.1 {
+                    return (Some((m, c)), false);
+                }
+                let diff = (0..self.vars).filter(|&v| root_free[v] && m[v + 1] != best.0[v + 1]).count();
+                if diff >= 3 {
+                    self.work = Some((m, c));
+                    self.work_version = self.work_version.wrapping_add(1);
+                    self.work_iters_left = 48;
+                    self.work_stagnant = 0;
+                    self.free_frac = 0.14;
+                    self.sub_conflict_budget = 250;
+                    self.var_tries.fill(0);
+                    return (None, false);
+                }
+            }
+        }
+
+        let kick_frac = (0.20 + 0.04 * ((self.kick_count % 3) as f64)).min(0.30);
+        let target_k = ((free_list.len() as f64) * kick_frac).round() as usize;
+        let target_k = target_k.clamp(min_k, max_k);
+        let strategy = self.kick_count & 3;
+        let freed = self.select_neighborhood(
+            strategy, solver, free_list, root_free, &best.0, dual_cert, target_k, max_k,
+        );
+        let d_min = (freed.len() / 3).clamp(4, 18);
+        let gap = dual_cert.map_or(0, |c| best.1.saturating_sub(c.lower_bound).max(0));
+        let pct_tol = (best.1.unsigned_abs() / 60).max(3) as i128;
+        let base_tol = if gap > 0 {
+            (gap * 2 / 3).max(4).min(pct_tol.max(16))
+        } else {
+            pct_tol.max(8)
+        };
+        let mult = 1 + ((self.kick_count / 3) % 3) as i128;
+        let tol = base_tol.saturating_mul(mult).min(pct_tol.saturating_mul(3).max(30));
+        let kick_target = best.1.saturating_add(tol).saturating_add(1);
+
+        match self.solve_subproblem(
+            problem, solver, obj_terms, dual_cert, root_free, &freed,
+            &best.0, best.1, kick_target, d_min, 280, stop,
+        ) {
+            LnsSubOutcome::Improved(m, c) => {
+                if opb::satisfies(problem, &m) {
+                    if c < best.1 {
+                        return (Some((m, c)), false);
+                    }
+                    if c <= best.1.saturating_add(tol) {
+                        self.work = Some((m, c));
+                        self.work_version = self.work_version.wrapping_add(1);
+                        self.work_iters_left = 40;
+                        self.work_stagnant = 0;
+                        self.free_frac = 0.14;
+                        self.sub_conflict_budget = 250;
+                        self.var_tries.fill(0);
+                    }
+                }
+                (None, false)
+            }
+            LnsSubOutcome::Stopped(partial) => {
+                let glob = partial.filter(|(m, c)| *c < best.1 && opb::satisfies(problem, m));
+                (glob, true)
+            }
+            LnsSubOutcome::Unsat | LnsSubOutcome::BudgetExceeded => (None, false),
+        }
+    }
+
+    /// Ejecuta una ráfaga de iteraciones LNS. Devuelve `(mejor_solucion_global_si_mejoro, detenido)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_burst(
+        &mut self,
+        problem: &Problem,
+        solver: &CpSolver,
+        obj_terms: &[(i64, i32)],
+        dual_cert: Option<&DualCertificate>,
+        best: &(Vec<bool>, i128),
+        max_iters: usize,
+        stop: Option<&AtomicBool>,
+    ) -> (Option<(Vec<bool>, i128)>, bool) {
+        let mut root_free = vec![false; self.vars];
+        let mut free_list: Vec<usize> = Vec::with_capacity(self.vars);
+        for v in 0..self.vars {
+            let fixed_root = solver.vals[v << 1] != 0 && solver.levels[v] == 0;
+            if !fixed_root {
+                root_free[v] = true;
+                free_list.push(v);
+            }
+        }
+        let n_free = free_list.len();
+        if n_free < 20 {
+            return (None, false);
+        }
+
+        let max_k = ((n_free * 30) / 100).max(1);
+        let min_k = ((n_free * 10) / 100).max(8).min(max_k);
+        // Asegurar que cualquier `work` heredado respeta las fijaciones nuevas en nivel 0.
+        if let Some((wm, _)) = &self.work {
+            let compatible = (0..self.vars).all(|v| {
+                let fixed_root = solver.vals[v << 1] != 0 && solver.levels[v] == 0;
+                !fixed_root || wm[v + 1] == (solver.vals[v << 1] == 1)
+            });
+            if !compatible {
+                self.work = None;
+                self.work_iters_left = 0;
+            }
+        }
+
+        for _ in 0..max_iters {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return (None, true);
+            }
+
+            // Si estamos estancados alrededor de `best`, lanzar una perturbación ruin-and-recreate
+            // para abrir una cuenca nueva sin perder jamás el incumbente global `best`.
+            if self.work.is_none() && self.stagnant_iters >= 20 && self.stagnant_iters % 16 == 0 {
+                self.refresh_margins(solver, &best.0, self.work_version);
+                let (direct_win, halted) = self.try_kick_basin(
+                    problem, solver, obj_terms, dual_cert, &free_list, &root_free, best, min_k, max_k, stop,
+                );
+                if direct_win.is_some() || halted {
+                    if direct_win.is_some() {
+                        self.work = None;
+                        self.work_iters_left = 0;
+                        self.stagnant_iters = 0;
+                        self.free_frac = (self.free_frac * 0.78).max(0.10);
+                        self.sub_conflict_budget = 250;
+                        self.work_version = self.work_version.wrapping_add(1);
+                    }
+                    return (direct_win, halted);
+                }
+            }
+
+            let in_work = self.work.is_some();
+            let (ref_model_owned, ref_cost) = match &self.work {
+                Some((m, c)) => (m.clone(), *c),
+                None => (best.0.clone(), best.1),
+            };
+            self.refresh_margins(solver, &ref_model_owned, self.work_version);
+            let target_k = ((n_free as f64) * self.free_frac).round() as usize;
+            let target_k = target_k.clamp(min_k, max_k);
+            let strategy = self.pick_strategy();
+            let freed = self.select_neighborhood(
+                strategy, solver, &free_list, &root_free, &ref_model_owned, dual_cert, target_k, max_k,
+            );
+            let budget = self.sub_conflict_budget;
+            match self.solve_subproblem(
+                problem, solver, obj_terms, dual_cert, &root_free, &freed,
+                &ref_model_owned, ref_cost, ref_cost, 0, budget, stop,
+            ) {
+                LnsSubOutcome::Improved(m, c) => {
+                    if c < ref_cost && opb::satisfies(problem, &m) {
+                        for t in &mut self.var_tries {
+                            *t /= 2;
+                        }
+                        for score in &mut self.strategy_score {
+                            *score = (*score * 0.90).max(1.0);
+                        }
+                        self.strategy_score[strategy] = (self.strategy_score[strategy] + 2.5).min(10.0);
+                        self.free_frac = (self.free_frac * 0.78).max(0.10);
+                        self.sub_conflict_budget = 250;
+                        if c < best.1 {
+                            // Mejora estricta del incumbente global: devolver inmediatamente al solver
+                            // principal para emitir `soli` + `inject_dual_cut`.
+                            self.work = None;
+                            self.work_iters_left = 0;
+                            self.stagnant_iters = 0;
+                            self.work_version = self.work_version.wrapping_add(1);
+                            return (Some((m, c)), false);
+                        }
+                        // Mejora dentro de la cuenca de trabajo: seguir descendiendo hacia `< best.1`.
+                        self.work = Some((m, c));
+                        self.work_version = self.work_version.wrapping_add(1);
+                        self.work_stagnant = 0;
+                        self.work_iters_left = (self.work_iters_left + 12).min(48);
+                    }
+                }
+                LnsSubOutcome::Unsat => {
+                    self.stagnant_iters += 1;
+                    self.strategy_score[strategy] = (self.strategy_score[strategy] * 0.90).max(1.0);
+                    for &v in &freed {
+                        self.var_tries[v] = self.var_tries[v].saturating_add(1);
+                    }
+                    self.free_frac = (self.free_frac + 0.03).min(0.30);
+                    if self.stagnant_iters % 6 == 0 && self.free_frac >= 0.299 {
+                        self.free_frac = 0.14;
+                    }
+                    if in_work {
+                        self.work_stagnant += 1;
+                        self.work_iters_left = self.work_iters_left.saturating_sub(1);
+                        if self.work_iters_left == 0 || self.work_stagnant >= 12 {
+                            self.work = None;
+                            self.work_stagnant = 0;
+                            self.work_version = self.work_version.wrapping_add(1);
+                        }
+                    }
+                }
+                LnsSubOutcome::BudgetExceeded => {
+                    self.stagnant_iters += 1;
+                    self.strategy_score[strategy] = (self.strategy_score[strategy] * 0.92).max(1.0);
+                    for &v in &freed {
+                        self.var_tries[v] = self.var_tries[v].saturating_add(1);
+                    }
+                    if self.stagnant_iters % 4 == 0 {
+                        if self.free_frac < 0.295 {
+                            self.free_frac = (self.free_frac + 0.03).min(0.30);
+                        } else {
+                            self.free_frac = 0.12;
+                            self.sub_conflict_budget = if self.sub_conflict_budget < 2000 {
+                                (self.sub_conflict_budget.saturating_mul(3) / 2).min(2000)
+                            } else {
+                                250
+                            };
+                        }
+                    }
+                    if in_work {
+                        self.work_stagnant += 1;
+                        self.work_iters_left = self.work_iters_left.saturating_sub(1);
+                        if self.work_iters_left == 0 || self.work_stagnant >= 12 {
+                            self.work = None;
+                            self.work_stagnant = 0;
+                            self.work_version = self.work_version.wrapping_add(1);
+                        }
+                    }
+                }
+                LnsSubOutcome::Stopped(partial) => {
+                    let glob = partial.filter(|(m, c)| *c < best.1 && opb::satisfies(problem, m));
+                    return (glob, true);
+                }
+            }
+        }
+        (None, false)
+    }
+}
+
+/// Registra en el solver principal (nivel 0) una solución incumbente ya comprobada,
+/// emitiendo `soli` y el corte dual certificado si procede.
+/// Devuelve `true` si se demostró contradicción global (óptimo certificado).
+fn accept_incumbent<W: Write>(
+    solver: &mut CpSolver,
+    neg_obj: &[(i64, i32)],
+    dual_cert: Option<&DualCertificate>,
+    model: &[bool],
+    cost: i128,
+    mut proof: Option<&mut OpbProofWriter<W>>,
+    on_improved: &mut Option<&mut dyn FnMut(i128)>,
+) -> bool {
+    let vars = solver.vars;
+    let Some(target_deg) = cost.checked_sub(1).and_then(i128::checked_neg) else {
+        return false;
+    };
+    if let Some(cb) = on_improved.as_deref_mut() {
+        cb(cost);
+    }
+    for v in 0..vars {
+        solver.phases[v] = u8::from(!model[v + 1]);
+    }
+    solver.backjump(0);
+    let soli_id = if let Some(log) = proof.as_deref_mut() {
+        log.emit_soli(model, vars)
+    } else {
+        0
+    };
+    let (terms, deg, needs_sat) = normalize_raw(neg_obj, target_deg, vars);
+    let pid = if let Some(log) = proof.as_deref_mut() {
+        if needs_sat && deg > 0 {
+            log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat], &[])
+        } else {
+            soli_id
+        }
+    } else {
+        0
+    };
+    if deg > 0 {
+        if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
+            if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                return true;
+            }
+        }
+        if let Some(confl) = solver.propagate() {
+            if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
+                return true;
+            }
+        }
+    }
+    if let Some(cert) = dual_cert {
+        if inject_dual_cut(solver, cert, cost, soli_id, proof) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resuelve un problema OPB directamente mediante Planos de Corte (sin bit-blasting a CNF),
 /// emitiendo opcionalmente una prueba VeriPB 3.0.2 nativa (`veripb --opb`).
 pub fn solve_opb<W: Write>(
     problem: &Problem,
+    proof: Option<&mut OpbProofWriter<W>>,
+    stop: Option<&AtomicBool>,
+    on_improved: Option<&mut dyn FnMut(i128)>,
+) -> (CpOutcome, CpStats) {
+    solve_opb_with_seed(problem, proof, stop, on_improved, DEFAULT_LNS_SEED)
+}
+
+/// Variante determinista de [`solve_opb`] con semilla explícita para la búsqueda por vecindarios grandes (LNS).
+pub fn solve_opb_with_seed<W: Write>(
+    problem: &Problem,
     mut proof: Option<&mut OpbProofWriter<W>>,
     stop: Option<&AtomicBool>,
     mut on_improved: Option<&mut dyn FnMut(i128)>,
+    seed: u64,
 ) -> (CpOutcome, CpStats) {
     let vars = problem.variables as usize;
     let mut solver = CpSolver::new(vars, proof.is_some());
@@ -2846,12 +4574,15 @@ pub fn solve_opb<W: Write>(
         }
         return (CpOutcome::Unsat, solver.stats);
     }
+    let orig_count = solver.constraints.len();
 
     let Some(obj_terms) = &problem.objective else {
-        let outcome = match solver.search(proof.as_deref_mut(), stop) {
-            Some(true) => CpOutcome::Sat(solver.extract_model()),
-            Some(false) => CpOutcome::Unsat,
-            None => CpOutcome::Stopped { best: None, lower_bound: None },
+        let outcome = match solver.search(proof.as_deref_mut(), stop, None) {
+            SearchResult::Sat => CpOutcome::Sat(solver.extract_model()),
+            SearchResult::Unsat => CpOutcome::Unsat,
+            SearchResult::Stopped | SearchResult::BudgetExceeded => {
+                CpOutcome::Stopped { best: None, lower_bound: None }
+            }
         };
         if let Some(log) = proof.as_deref() {
             solver.stats.proof_lines = log.lines();
@@ -2859,7 +4590,7 @@ pub fn solve_opb<W: Write>(
         return (outcome, solver.stats);
     };
 
-    // Optimización directa con mejora iterativa + `soli` en VeriPB 3.0.2.
+    // Optimización directa con mejora iterativa + `soli` en VeriPB 3.0.2 + LNS intercalado.
     let mut best: Option<(Vec<bool>, i128)> = None;
     let neg_obj: Option<Vec<(i64, i32)>> = obj_terms.iter()
         .map(|&(a, l)| a.checked_neg().map(|na| (na, l)))
@@ -2886,124 +4617,60 @@ pub fn solve_opb<W: Write>(
     solver.stats.lower_bound = root_lb;
 
     if let Some((model, cost)) = initial_incumbent {
-        if let Some(target_deg) = cost.checked_sub(1).and_then(i128::checked_neg) {
-            if let Some(cb) = on_improved.as_deref_mut() {
-                cb(cost);
-            }
-            for v in 0..vars {
-                solver.phases[v] = u8::from(!model[v + 1]);
-            }
+        if cost.checked_sub(1).and_then(i128::checked_neg).is_some() {
             best = Some((model.clone(), cost));
-            let soli_id = if let Some(log) = proof.as_deref_mut() {
-                log.emit_soli(&model, vars)
-            } else {
-                0
-            };
-            let (terms, deg, needs_sat) = normalize_raw(&neg_obj, target_deg, vars);
-            let pid = if let Some(log) = proof.as_deref_mut() {
-                if needs_sat && deg > 0 {
-                    log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat], &[])
-                } else {
-                    soli_id
+            if accept_incumbent(
+                &mut solver,
+                &neg_obj,
+                dual_cert.as_ref(),
+                &model,
+                cost,
+                proof.as_deref_mut(),
+                &mut on_improved,
+            ) {
+                if let Some(log) = proof.as_deref() {
+                    solver.stats.proof_lines = log.lines();
                 }
-            } else {
-                0
-            };
-            if deg > 0 {
-                if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
-                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                        if let Some(log) = proof.as_deref() {
-                            solver.stats.proof_lines = log.lines();
-                        }
-                        let (m, c) = best.unwrap();
-                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
-                    }
-                }
-                if let Some(confl) = solver.propagate() {
-                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                        if let Some(log) = proof.as_deref() {
-                            solver.stats.proof_lines = log.lines();
-                        }
-                        let (m, c) = best.unwrap();
-                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
-                    }
-                }
+                let (m, c) = best.unwrap();
+                return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
             }
-            // Inyectar corte dual certificado: fija variables por coste reducido y poda por cota dual.
-            if let Some(cert) = &dual_cert {
-                if inject_dual_cut(&mut solver, cert, cost, soli_id, proof.as_deref_mut()) {
+        }
+    }
+
+    let mut lns: Option<LnsEngine> = None;
+    let mut global_slice: u64 = 500;
+
+    loop {
+        let root_free_count = (0..vars)
+            .filter(|&v| !(solver.vals[v << 1] != 0 && solver.levels[v] == 0))
+            .count();
+        let can_lns = best.is_some() && root_free_count >= 24 && root_lb.is_none_or(|lb| best.as_ref().unwrap().1 > lb);
+        let slice_limit = can_lns.then_some(global_slice);
+
+        match solver.search(proof.as_deref_mut(), stop, slice_limit) {
+            SearchResult::Sat => {
+                let model = solver.extract_model();
+                debug_assert!(opb::satisfies(problem, &model));
+                let cost = opb::evaluate(obj_terms, &model);
+                best = Some((model.clone(), cost));
+                if accept_incumbent(
+                    &mut solver,
+                    &neg_obj,
+                    dual_cert.as_ref(),
+                    &model,
+                    cost,
+                    proof.as_deref_mut(),
+                    &mut on_improved,
+                ) {
                     if let Some(log) = proof.as_deref() {
                         solver.stats.proof_lines = log.lines();
                     }
                     let (m, c) = best.unwrap();
                     return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
                 }
+                global_slice = 500;
             }
-        }
-    }
-
-    loop {
-        match solver.search(proof.as_deref_mut(), stop) {
-            Some(true) => {
-                let model = solver.extract_model();
-                debug_assert!(opb::satisfies(problem, &model));
-                let cost = opb::evaluate(obj_terms, &model);
-                if let Some(cb) = on_improved.as_deref_mut() {
-                    cb(cost);
-                }
-                best = Some((model.clone(), cost));
-                // Emitir `soli` (VeriPB agrega automáticamente `obj <= cost - 1`).
-                let soli_id = if let Some(log) = proof.as_deref_mut() {
-                    log.emit_soli(&model, vars)
-                } else {
-                    0
-                };
-                // Añadir `-obj >= -(cost - 1)` al nivel 0 conservando todas las cláusulas aprendidas.
-                solver.backjump(0);
-                let target_deg = -(cost - 1);
-                let (terms, deg, needs_sat) = normalize_raw(&neg_obj, target_deg, vars);
-                let pid = if let Some(log) = proof.as_deref_mut() {
-                    if needs_sat && deg > 0 {
-                        log.emit_pol(&[PolOp::Id(soli_id), PolOp::Sat], &[])
-                    } else {
-                        soli_id
-                    }
-                } else {
-                    0
-                };
-                if deg == 0 {
-                    // Imposible tras `soli` (el coste siempre mejora), pero guardamos invariante.
-                    continue;
-                }
-                if let Some(confl) = solver.add_constraint(terms, deg, pid, false, 1) {
-                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                        if let Some(log) = proof.as_deref() {
-                            solver.stats.proof_lines = log.lines();
-                        }
-                        let (m, c) = best.unwrap();
-                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
-                    }
-                }
-                if let Some(confl) = solver.propagate() {
-                    if solver.analyze_and_learn(confl, proof.as_deref_mut()).is_none() {
-                        if let Some(log) = proof.as_deref() {
-                            solver.stats.proof_lines = log.lines();
-                        }
-                        let (m, c) = best.unwrap();
-                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
-                    }
-                }
-                if let Some(cert) = &dual_cert {
-                    if inject_dual_cut(&mut solver, cert, cost, soli_id, proof.as_deref_mut()) {
-                        if let Some(log) = proof.as_deref() {
-                            solver.stats.proof_lines = log.lines();
-                        }
-                        let (m, c) = best.unwrap();
-                        return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
-                    }
-                }
-            }
-            Some(false) => {
+            SearchResult::Unsat => {
                 if let Some(log) = proof.as_deref() {
                     solver.stats.proof_lines = log.lines();
                 }
@@ -3012,7 +4679,92 @@ pub fn solve_opb<W: Write>(
                     None => (CpOutcome::Unsat, solver.stats),
                 };
             }
-            None => {
+            SearchResult::BudgetExceeded => {
+                let Some(incumbent) = best.clone() else {
+                    continue;
+                };
+                let engine = lns.get_or_insert_with(|| LnsEngine::new(&solver, orig_count, obj_terms, seed));
+                let large_problem = root_free_count >= 100 || (vars >= 150 && root_free_count >= 36);
+                let burst_iters = if root_free_count >= 100 {
+                    80
+                } else if large_problem {
+                    32
+                } else {
+                    8
+                };
+                let mut cur_incumbent = incumbent;
+                let mut any_improved = false;
+                let mut halted_now = false;
+                let max_chaining = if large_problem { 16 } else { 3 };
+                for _ in 0..max_chaining {
+                    let (improved, halted) = engine.run_burst(
+                        problem,
+                        &solver,
+                        obj_terms,
+                        dual_cert.as_ref(),
+                        &cur_incumbent,
+                        burst_iters,
+                        stop,
+                    );
+                    halted_now = halted;
+                    if let Some((new_model, new_cost)) = improved {
+                        if new_cost < cur_incumbent.1 && opb::satisfies(problem, &new_model) {
+                            any_improved = true;
+                            best = Some((new_model.clone(), new_cost));
+                            cur_incumbent = (new_model.clone(), new_cost);
+                            if !halted
+                                && accept_incumbent(
+                                    &mut solver,
+                                    &neg_obj,
+                                    dual_cert.as_ref(),
+                                    &new_model,
+                                    new_cost,
+                                    proof.as_deref_mut(),
+                                    &mut on_improved,
+                                )
+                            {
+                                if let Some(log) = proof.as_deref() {
+                                    solver.stats.proof_lines = log.lines();
+                                }
+                                let (m, c) = best.unwrap();
+                                return (CpOutcome::Optimum { model: m, cost: c }, solver.stats);
+                            }
+                            if halted {
+                                if let Some(cb) = on_improved.as_deref_mut() {
+                                    cb(new_cost);
+                                }
+                                break;
+                            }
+                            if root_lb.is_some_and(|lb| new_cost <= lb) {
+                                break;
+                            }
+                            // Seguir encadenando LNS mientras siga mejorando sin gastar conflictos globales.
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if any_improved {
+                    global_slice = if large_problem { 64 } else { 250 };
+                } else if root_free_count >= 100 {
+                    global_slice = 64;
+                } else if large_problem {
+                    global_slice = (global_slice.saturating_mul(2)).min(1024);
+                } else {
+                    global_slice = (global_slice.saturating_mul(2)).min(16_000);
+                }
+                if halted_now {
+                    if let Some(log) = proof.as_deref() {
+                        solver.stats.proof_lines = log.lines();
+                    }
+                    let lb = match (&best, root_lb) {
+                        (Some((_, cost)), Some(lb)) => Some(lb.min(*cost)),
+                        (_, lb) => lb,
+                    };
+                    return (CpOutcome::Stopped { best, lower_bound: lb }, solver.stats);
+                }
+            }
+            SearchResult::Stopped => {
                 if let Some(log) = proof.as_deref() {
                     solver.stats.proof_lines = log.lines();
                 }
