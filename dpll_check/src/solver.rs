@@ -323,6 +323,11 @@ pub struct Stats {
     pub trace_dominances: u64,
     pub trace_deletions: u64,
     pub trace_truncated: bool,
+    pub lns_iters: u64,
+    pub lns_improved: u64,
+    pub lns_sub_unsat: u64,
+    pub lns_sub_budget: u64,
+    pub lns_first_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -396,12 +401,14 @@ impl Solution {
             None => "null".to_owned(),
         };
         let stats = &self.stats;
+        let lns_first_ms = stats.lns_first_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}"));
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{}}}}}",
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
             self.model_checked, self.proof_checked, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
+            stats.lns_iters, stats.lns_improved, stats.lns_sub_unsat, stats.lns_sub_budget,
         );
         out
     }
@@ -1336,6 +1343,11 @@ fn run_pb_cutting_planes(
     stats.trace_lines = cp_stats.proof_lines;
     stats.trace_bytes = context.gauge.bytes.load(Ordering::Relaxed);
     stats.trace_truncated = context.gauge.truncated.load(Ordering::Relaxed);
+    stats.lns_iters = cp_stats.lns_iters;
+    stats.lns_improved = cp_stats.lns_improved;
+    stats.lns_sub_unsat = cp_stats.lns_sub_unsat;
+    stats.lns_sub_budget = cp_stats.lns_sub_budget;
+    stats.lns_first_ms = cp_stats.lns_first_ms;
 
     let root_lb = cp_stats.lower_bound;
     let (best, refuted, stopped, stopped_lb) = match outcome {

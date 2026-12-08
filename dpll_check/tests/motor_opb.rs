@@ -1019,3 +1019,164 @@ fn quickxplain_opb_core_extracts_minimal_subset_from_large_unsat_under_tight_tim
         );
     }
 }
+
+fn generate_dense_sparse_knapsack(n: usize, rows: usize, width: usize, seed: u64) -> String {
+    let mut next = generator(seed);
+    let mut text = String::from("min: ");
+    for j in 0..n {
+        let p = 5 + next(96) as i64;
+        text.push_str(&format!("-{p} x{} ", j + 1));
+    }
+    text.push_str(";\n");
+    let mut chosen = Vec::with_capacity(width);
+    for _ in 0..rows {
+        chosen.clear();
+        while chosen.len() < width {
+            let v = next(n as u64) as usize;
+            if !chosen.contains(&v) {
+                chosen.push(v);
+            }
+        }
+        let mut sum_w: i64 = 0;
+        let mut row_terms: Vec<(usize, i64)> = Vec::with_capacity(width);
+        for &v in &chosen {
+            let w = 5 + next(95) as i64;
+            sum_w += w;
+            row_terms.push((v, w));
+        }
+        let cap = sum_w / 3;
+        for (v, w) in row_terms {
+            text.push_str(&format!("-{w} x{} ", v + 1));
+        }
+        text.push_str(&format!(">= -{cap} ;\n"));
+    }
+    text
+}
+
+fn generate_large_multiset_cover(n_sets: usize, n_rows: usize, width: usize, seed: u64) -> String {
+    let mut next = generator(seed);
+    let mut text = String::from("min: ");
+    for j in 0..n_sets {
+        let c = 1 + next(100) as i64;
+        text.push_str(&format!("+{c} x{} ", j + 1));
+    }
+    text.push_str(";\n");
+    let mut chosen = Vec::with_capacity(width);
+    for _ in 0..n_rows {
+        chosen.clear();
+        while chosen.len() < width {
+            let v = next(n_sets as u64) as usize;
+            if !chosen.contains(&v) {
+                chosen.push(v);
+            }
+        }
+        let rhs = if next(3) == 0 { 2 } else { 1 };
+        for &v in &chosen {
+            text.push_str(&format!("+1 x{} ", v + 1));
+        }
+        text.push_str(&format!(">= {rhs} ;\n"));
+    }
+    text
+}
+
+fn parse_json_f64_field(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    if rest.starts_with("null") {
+        return None;
+    }
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    rest[..end].trim().parse::<f64>().ok()
+}
+
+#[test]
+fn lns_a1_a2_large_dense_knapsack_and_set_cover_progress_and_telemetry() {
+    let scratch = Scratch::new("lns_a1_a2");
+
+    // 1. A1: Mochila densa grande (1200 vars x 120 restricciones de ancho 60).
+    let mkp_text = generate_dense_sparse_knapsack(1200, 120, 60, 0x4131_1200_0120);
+    let mkp_prob = motor_core::opb::parse(&mkp_text).unwrap();
+    let mkp_obj = mkp_prob.objective.as_deref().unwrap();
+    let mkp_in = scratch.file("dense_mkp_1200x120.opb", &mkp_text);
+
+    let mkp_1s = motor(&["solve", &mkp_in, "--no-verify", "--json", "--seed", "15", "--timeout", "1"]);
+    let mkp_3s = motor(&["solve", &mkp_in, "--no-verify", "--json", "--seed", "15", "--timeout", "3"]);
+
+    let mut mkp_costs = Vec::new();
+    let mut mkp_lbs = Vec::new();
+    for (tag, out) in [("mkp_1s", &mkp_1s), ("mkp_3s", &mkp_3s)] {
+        assert!(matches!(out.status.code(), Some(30 | 124)), "{tag}: {:?}", out.status.code());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let last = stdout.lines().last().expect("sin JSON");
+        assert!(last.contains("\"model_checked\":true"), "{tag}: {last}");
+        let cost = parse_json_i64_field(last, "cost").expect("sin cost");
+        let lb = parse_json_i64_field(last, "lower_bound").expect("sin lower_bound");
+        assert!(lb <= cost, "{tag}: lower_bound ({lb}) > cost ({cost})");
+        let iters = parse_json_i64_field(last, "lns_iters").expect("sin lns_iters");
+        let impr = parse_json_i64_field(last, "lns_improved").expect("sin lns_improved");
+        let unsat = parse_json_i64_field(last, "lns_sub_unsat").expect("sin lns_sub_unsat");
+        let budg = parse_json_i64_field(last, "lns_sub_budget").expect("sin lns_sub_budget");
+        let first_ms = parse_json_f64_field(last, "lns_first_ms").expect("sin lns_first_ms");
+        assert!(iters > 20, "{tag}: pocas iteraciones LNS ({iters})");
+        assert!(impr >= 1, "{tag}: LNS debe mejorar al menos una vez ({impr})");
+        assert!(first_ms >= 0.0 && first_ms < 2500.0, "{tag}: lns_first_ms excesivo ({first_ms})");
+        assert!(unsat >= 0 && budg >= 0 && impr + unsat + budg <= iters + 1, "{tag}: telemetria inconsistente {last}");
+
+        let mut assign = vec![false; mkp_prob.variables as usize + 1];
+        for lit in parse_json_model(last) {
+            assign[lit.unsigned_abs() as usize] = lit > 0;
+        }
+        assert!(motor_core::opb::satisfies(&mkp_prob, &assign), "{tag}: modelo invalido");
+        assert_eq!(motor_core::opb::evaluate(mkp_obj, &assign), i128::from(cost), "{tag}: coste inconsistente");
+        mkp_costs.push(cost);
+        mkp_lbs.push(lb);
+    }
+    assert!(mkp_costs[1] <= mkp_costs[0], "A1: 3s ({}) no debe empeorar 1s ({})", mkp_costs[1], mkp_costs[0]);
+    if mkp_1s.status.code() == Some(124) && mkp_3s.status.code() == Some(124) {
+        assert_eq!(mkp_lbs[0], mkp_lbs[1], "A1: lower_bound debe ser estable en timeout");
+    }
+
+    // 2. A2: Cobertura de conjuntos grande (1200 conjuntos x 900 elementos, rhs en {1,2}).
+    let sc_text = generate_large_multiset_cover(1200, 900, 10, 0x4132_1200_0900);
+    let sc_prob = motor_core::opb::parse(&sc_text).unwrap();
+    let sc_obj = sc_prob.objective.as_deref().unwrap();
+    let sc_in = scratch.file("large_set_cover_1200x900.opb", &sc_text);
+
+    let sc_1s = motor(&["solve", &sc_in, "--no-verify", "--json", "--seed", "11", "--timeout", "1"]);
+    let sc_3s = motor(&["solve", &sc_in, "--no-verify", "--json", "--seed", "11", "--timeout", "3"]);
+
+    let mut sc_costs = Vec::new();
+    let mut sc_lbs = Vec::new();
+    for (tag, out) in [("sc_1s", &sc_1s), ("sc_3s", &sc_3s)] {
+        assert!(matches!(out.status.code(), Some(30 | 124)), "{tag}: {:?}", out.status.code());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let last = stdout.lines().last().expect("sin JSON");
+        assert!(last.contains("\"model_checked\":true"), "{tag}: {last}");
+        let cost = parse_json_i64_field(last, "cost").expect("sin cost");
+        let lb = parse_json_i64_field(last, "lower_bound").expect("sin lower_bound");
+        assert!(lb <= cost, "{tag}: lower_bound ({lb}) > cost ({cost})");
+        let iters = parse_json_i64_field(last, "lns_iters").expect("sin lns_iters");
+        let impr = parse_json_i64_field(last, "lns_improved").expect("sin lns_improved");
+        let unsat = parse_json_i64_field(last, "lns_sub_unsat").expect("sin lns_sub_unsat");
+        let budg = parse_json_i64_field(last, "lns_sub_budget").expect("sin lns_sub_budget");
+        let first_ms = parse_json_f64_field(last, "lns_first_ms").expect("sin lns_first_ms");
+        assert!(iters > 20, "{tag}: pocas iteraciones LNS ({iters})");
+        assert!(impr >= 1, "{tag}: LNS debe mejorar cobertura al menos una vez ({impr})");
+        assert!(first_ms >= 0.0 && first_ms < 2500.0, "{tag}: lns_first_ms excesivo ({first_ms})");
+        assert!(unsat >= 0 && budg >= 0 && impr + unsat + budg <= iters + 1, "{tag}: telemetria inconsistente {last}");
+
+        let mut assign = vec![false; sc_prob.variables as usize + 1];
+        for lit in parse_json_model(last) {
+            assign[lit.unsigned_abs() as usize] = lit > 0;
+        }
+        assert!(motor_core::opb::satisfies(&sc_prob, &assign), "{tag}: modelo de cobertura invalido");
+        assert_eq!(motor_core::opb::evaluate(sc_obj, &assign), i128::from(cost), "{tag}: coste inconsistente");
+        sc_costs.push(cost);
+        sc_lbs.push(lb);
+    }
+    assert!(sc_costs[1] <= sc_costs[0], "A2: 3s ({}) no debe empeorar 1s ({})", sc_costs[1], sc_costs[0]);
+    // Brecha primal-dual ajustada en cobertura grande tras A2 (< 6% sobre cota dual LP).
+    let dual_gap = (sc_costs[1] - sc_lbs[1]) as f64 / (sc_lbs[1].max(1) as f64);
+    assert!(dual_gap < 0.06, "A2: hueco primal-dual demasiado alto en cobertura ({:.2}%)", dual_gap * 100.0);
+}
