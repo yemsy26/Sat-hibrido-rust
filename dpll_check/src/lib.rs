@@ -12,6 +12,7 @@ pub mod gen_ramsey;
 pub mod gpu_dispatcher;
 #[path = "hybrid.rs"]
 pub mod hybrid;
+pub mod json_model;
 #[cfg(feature = "gpu")]
 pub mod k43;
 #[cfg(feature = "gpu")]

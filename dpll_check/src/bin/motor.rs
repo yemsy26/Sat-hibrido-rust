@@ -57,6 +57,7 @@
 #![deny(warnings)]
 
 use motor_core::dimacs::{self, Formula};
+use motor_core::json_model::{self, NamedValue};
 use motor_core::opb;
 use motor_core::solver::{
     self, json_string, warnings_to_json, Event, Extras, Halt, Problem, SoftViolation, Stats, Status, Warning,
@@ -74,8 +75,8 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = concat!("motor ", env!("CARGO_PKG_VERSION"));
 const CHECK_MAX_VIOLATED: usize = 100;
-const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
-const HELP: &str = "motor - Solver SAT/PB/MaxSAT con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
+const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf|problema.json> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf|problema.json> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
+const HELP: &str = "motor - Solver SAT/PB/MaxSAT con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf|problema.json> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf|problema.json> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
 const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --hint F              Asignacion orientativa parcial o completa (DIMACS o PB)\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb/.wbo/.wcnf, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
 const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones duras de <problema> y evalua su coste objetivo\n(incluyendo penalizaciones de reglas blandas en WBO y WCNF).\nAsocia etiquetas previas `c @label <nombre>` (.cnf/.wcnf) o `* @label <nombre>` (.opb/.wbo).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n[,\"soft_violated\":[...]],\"warnings\":[...]}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones duras (ok: true)\n  1   Modelo legible que incumple al menos una restriccion dura (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
 const GEN_HELP: &str = "Uso:\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]";
@@ -199,7 +200,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
         return Err(USAGE.into());
     }
     let lower = options.input.to_ascii_lowercase();
-    if lower.ends_with(".opb") || lower.ends_with(".wbo") || lower.ends_with(".wcnf") {
+    if lower.ends_with(".opb") || lower.ends_with(".wbo") || lower.ends_with(".wcnf") || lower.ends_with(".json") {
         let refused = [
             ("--ramsey-symm", options.ramsey_symm.is_some()), ("--use-gpu", options.use_gpu),
             ("--recube-conflicts", options.recube.is_some()), ("--deep-trail", options.deep_trail.is_some()),
@@ -207,10 +208,10 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             ("--csv", options.csv.is_some()),
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, used)| *used) {
-            return Err(format!("Opcion no admitida con .opb/.wbo/.wcnf: {flag}"));
+            return Err(format!("Opcion no admitida con .opb/.wbo/.wcnf/.json: {flag}"));
         }
     } else if options.cnf.is_some() {
-        return Err("--cnf solo tiene sentido con un .opb/.wbo/.wcnf".into());
+        return Err("--cnf solo tiene sentido con un .opb/.wbo/.wcnf/.json".into());
     }
     if options.json && options.csv.is_some() {
         return Err("--json y --csv son dos salidas distintas: elige una".into());
@@ -617,17 +618,36 @@ fn run(options: Options) -> Result<i32, String> {
     if matches!(solution.halt, Some(Halt::Timeout | Halt::Cancelled)) {
         eprintln!("c limite de tiempo agotado");
     }
-    let line = solution.model.as_ref().map(|model| {
-        if problem.prefers_dimacs_model() {
-            format!("v {} 0", model.iter().map(i32::to_string).collect::<Vec<_>>().join(" "))
-        } else {
-            format!("v {}", model.iter().map(|&literal| {
-                format!("{}x{}", if literal < 0 { "-" } else { "" }, literal.unsigned_abs())
-            }).collect::<Vec<_>>().join(" "))
+    let line = if let Some(values) = &solution.values {
+        Some(format!(
+            "v {}",
+            values
+                .iter()
+                .map(|(name, val)| match val {
+                    NamedValue::Bool(b) => format!("{name}={b}"),
+                    NamedValue::Int(n) => format!("{name}={n}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ))
+    } else {
+        solution.model.as_ref().map(|model| {
+            if problem.prefers_dimacs_model() {
+                format!("v {} 0", model.iter().map(i32::to_string).collect::<Vec<_>>().join(" "))
+            } else {
+                format!("v {}", model.iter().map(|&literal| {
+                    format!("{}x{}", if literal < 0 { "-" } else { "" }, literal.unsigned_abs())
+                }).collect::<Vec<_>>().join(" "))
+            }
+        })
+    };
+    if let Some(path) = &options.model {
+        if let Some(values) = &solution.values {
+            let content = json_model::format_solution_file(values, json_string);
+            std::fs::write(path, content).map_err(|error| format!("{path}: {error}"))?;
+        } else if let Some(line) = &line {
+            std::fs::write(path, format!("{line}\n")).map_err(|error| format!("{path}: {error}"))?;
         }
-    });
-    if let (Some(path), Some(line)) = (&options.model, &line) {
-        std::fs::write(path, format!("{line}\n")).map_err(|error| format!("{path}: {error}"))?;
     }
     if let Some(core) = &solution.unsat_core {
         let ids: Vec<String> = core.iter().map(usize::to_string).collect();
@@ -761,6 +781,38 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
     let model_text = read_input_file(model_path)?;
 
     let ext = problem_path.extension().and_then(|e| e.to_str());
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        let model_def = json_model::parse_json_model(&problem_text)
+            .map_err(|e| format!("{}: {e}", problem_path.display()))?;
+        let values = json_model::parse_solution_json(&model_text, &model_def)
+            .map_err(|e| format!("{}: {e}", model_path.display()))?;
+        let eval = json_model::evaluate_json_model(&model_def, &values, CHECK_MAX_VIOLATED);
+        let violated = eval
+            .violated
+            .into_iter()
+            .map(|v| CheckViolation {
+                index: v.index,
+                label: v.label,
+                value: v.value,
+                op: v.op,
+                bound: v.bound,
+            })
+            .collect();
+        let soft_violated = eval.soft_violated.map(|items| {
+            items
+                .into_iter()
+                .map(|s| SoftViolation { index: s.index, weight: s.weight, label: s.label })
+                .collect()
+        });
+        return Ok(CheckReport {
+            ok: eval.ok,
+            cost: eval.cost,
+            violated,
+            violated_total: eval.violated_total,
+            soft_violated,
+            warnings: model_def.warnings,
+        });
+    }
     let is_opb_or_wbo = ext.is_some_and(|e| e.eq_ignore_ascii_case("opb") || e.eq_ignore_ascii_case("wbo"));
     let is_wcnf = !is_opb_or_wbo
         && (ext.is_some_and(|e| e.eq_ignore_ascii_case("wcnf")) || dimacs::looks_like_wcnf(&problem_text));

@@ -1505,3 +1505,224 @@ fn b7_warnings_array_in_solve_and_check_json_preserves_verdicts_and_exit_codes()
     assert_eq!(clean_out.status.code(), Some(10));
     assert!(text(&clean_out).0.contains("\"warnings\":[]"), "{}", text(&clean_out).0);
 }
+
+#[test]
+fn b6_json_high_level_modeling_solve_check_unsat_and_errors() {
+    let scratch = Scratch::new("b6_json");
+
+    // 1. Modelo completo: bool con `count`, enteros acotados, linear, at_most/at_least/exactly,
+    //    all_different, implies (bool y lineal), no_overlap, etiqueta `label`, regla blanda `weight` y objetivo `min`.
+    let sched_json = r#"{
+      "variables": [
+        {"name": "sel", "type": "bool", "count": 4},
+        {"name": "boost", "type": "bool"},
+        {"name": "s1", "type": "int", "min": 0, "max": 10},
+        {"name": "s2", "type": "int", "min": 0, "max": 10},
+        {"name": "s3", "type": "int", "min": 0, "max": 10},
+        {"name": "room", "type": "int", "min": 1, "max": 3, "count": 3}
+      ],
+      "constraints": [
+        {"type": "exactly", "vars": ["sel_0", "sel_1", "sel_2", "sel_3"], "k": 2, "label": "dos_recursos"},
+        {"type": "at_most", "vars": ["sel_0", "sel_1"], "k": 1, "label": "mutua_excl"},
+        {"type": "at_least", "vars": ["sel_2", "sel_3"], "k": 1, "label": "cobertura_alta"},
+        {"type": "implies", "if": "sel_3", "then": "boost", "label": "imp_boost"},
+        {"type": "implies", "if": "boost", "then": {"type": "linear", "terms": [{"var": "s1", "coeff": 1}], "op": "<=", "rhs": 1}, "label": "boost_temprano"},
+        {"type": "all_different", "vars": ["room_0", "room_1", "room_2"], "label": "salas_distintas"},
+        {"type": "no_overlap", "tasks": [{"start": "s1", "duration": 3}, {"start": "s2", "duration": 4}, {"start": "s3", "duration": 2}], "label": "maquina_unica"},
+        {"type": "linear", "terms": [{"var": "s3", "coeff": 1}, {"var": "s1", "coeff": -1}], "op": ">=", "rhs": 3, "label": "precedencia"},
+        {"type": "linear", "terms": [{"var": "s2", "coeff": 1}], "op": "<=", "rhs": 0, "weight": 8, "label": "pref_s2_cero"}
+      ],
+      "objective": {
+        "sense": "min",
+        "terms": [
+          {"var": "s1", "coeff": 1},
+          {"var": "s2", "coeff": 1},
+          {"var": "s3", "coeff": 1}
+        ]
+      }
+    }"#;
+    // Solucion optima con s2=0 (cumple blanda, sin penalizacion):
+    // s2=0 (ocupa [0,4)), s1=4 (ocupa [4,7)), s3=7 (ocupa [7,9)), suma = 0+4+7 = 11.
+    // Si violara s2<=0 (+8): mejor s1=0, s3=3, s2=5 -> suma 8+8 = 16 > 11.
+    // Con s1=4 > 1, `boost` debe ser false y por `imp_boost` `sel_3` debe ser false;
+    // asi `sel_2=true` y exactamente uno de `sel_0`/`sel_1` es true.
+    let sched_path = scratch.file("sched.json", sched_json);
+    let sched_sol_path = scratch.path("sched_sol.json");
+    let out = motor(&["solve", &sched_path, "--no-verify", "--model", &sched_sol_path, "--json"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(30), "{stdout}\n{stderr}");
+    let line = stdout.trim();
+    assert!(line.contains("\"schema\":1"), "{line}");
+    assert!(line.contains("\"status\":\"OPTIMUM\""), "{line}");
+    assert!(line.contains("\"cost\":11"), "{line}");
+    assert!(line.contains("\"lower_bound\":11"), "{line}");
+    assert!(line.contains("\"soft_violated\":[]"), "{line}");
+    assert!(line.contains("\"warnings\":[]"), "{line}");
+    assert!(line.contains("\"values\":{"), "{line}");
+    for var_name in ["\"sel_0\":", "\"sel_1\":", "\"sel_2\":true", "\"sel_3\":false", "\"boost\":false", "\"s1\":4", "\"s2\":0", "\"s3\":7", "\"room_0\":", "\"room_1\":", "\"room_2\":"] {
+        assert!(line.contains(var_name), "faltaba {var_name} en {line}");
+    }
+
+    // Comprobacion cruzada con `motor check` usando el fichero `--model` y usando la salida JSON directa de `solve`.
+    let chk_model = motor(&["check", &sched_path, &sched_sol_path, "--json"]);
+    let (chk_out, chk_err) = text(&chk_model);
+    assert_eq!(chk_model.status.code(), Some(0), "{chk_out}\n{chk_err}");
+    assert_eq!(
+        chk_out.trim(),
+        "{\"schema\":1,\"ok\":true,\"cost\":11,\"violated\":[],\"violated_total\":0,\"soft_violated\":[],\"warnings\":[]}"
+    );
+
+    let full_solve_json = scratch.file("solve_out.json", line);
+    let chk_pipe = motor(&["check", &sched_path, &full_solve_json, "--json"]);
+    assert_eq!(chk_pipe.status.code(), Some(0), "{}", text(&chk_pipe).0);
+    assert!(text(&chk_pipe).0.contains("\"ok\":true") && text(&chk_pipe).0.contains("\"cost\":11"));
+
+    // Solucion que incumple `dos_recursos` (1/2), `salas_distintas` (room_0=room_1=1), `maquina_unica` (s1=0, s2=2 solapan)
+    // y ademas incumple la blanda `pref_s2_cero` (s2=2 -> +8).
+    let bad_sol = scratch.file(
+        "bad_sol.json",
+        r#"{"sel_0":false,"sel_1":false,"sel_2":true,"sel_3":false,"boost":false,"s1":0,"s2":2,"s3":3,"room_0":1,"room_1":1,"room_2":3}"#,
+    );
+    let chk_bad = motor(&["check", &sched_path, &bad_sol, "--json"]);
+    let (bad_out, bad_err) = text(&chk_bad);
+    assert_eq!(chk_bad.status.code(), Some(1), "{bad_out}\n{bad_err}");
+    assert!(bad_out.contains("\"ok\":false"), "{bad_out}");
+    assert!(bad_out.contains("\"cost\":13"), "coste 0+2+3 + 8 = 13: {bad_out}");
+    assert!(bad_out.contains("\"violated_total\":3"), "{bad_out}");
+    assert!(bad_out.contains("\"label\":\"dos_recursos\""), "{bad_out}");
+    assert!(bad_out.contains("\"label\":\"salas_distintas\""), "{bad_out}");
+    assert!(bad_out.contains("\"label\":\"maquina_unica\""), "{bad_out}");
+    assert!(bad_out.contains("\"soft_violated\":[{\"index\":1,\"weight\":8,\"label\":\"pref_s2_cero\"}]"), "{bad_out}");
+
+    // 2. Objetivo `max` con variables enteras (con min != 0) y penalizacion blanda.
+    let max_json = r#"{
+      "variables": [
+        {"name": "x", "type": "int", "min": 2, "max": 6},
+        {"name": "y", "type": "int", "min": 1, "max": 5},
+        {"name": "flag", "type": "bool"}
+      ],
+      "constraints": [
+        {"type": "linear", "terms": [{"var": "x", "coeff": 1}, {"var": "y", "coeff": 1}], "op": "<=", "rhs": 9, "label": "presupuesto"},
+        {"type": "implies", "if": {"var": "x", "op": ">=", "rhs": 6}, "then": "flag", "label": "activar_flag"},
+        {"type": "linear", "terms": [{"var": "flag", "coeff": 1}], "op": "==", "rhs": 0, "weight": 3, "label": "penal_flag"}
+      ],
+      "objective": {
+        "sense": "max",
+        "terms": [
+          {"var": "x", "coeff": 5},
+          {"var": "y", "coeff": 2}
+        ]
+      }
+    }"#;
+    // Con x=6, y=3 -> flag=true (penal 3): 30 + 6 - 3 = 33.
+    // Con x=5, y=4 -> flag=false (penal 0): 25 + 8 = 33. Optimo exacto = 33.
+    let max_path = scratch.file("max.json", max_json);
+    let max_sol = scratch.path("max_sol.json");
+    let max_out = motor(&["solve", &max_path, "--no-verify", "--model", &max_sol, "--json"]);
+    let (max_line, max_err) = text(&max_out);
+    assert_eq!(max_out.status.code(), Some(30), "{max_line}\n{max_err}");
+    assert!(max_line.contains("\"cost\":33") && max_line.contains("\"lower_bound\":33"), "{max_line}");
+    let chk_max = motor(&["check", &max_path, &max_sol, "--json"]);
+    assert_eq!(chk_max.status.code(), Some(0), "{}", text(&chk_max).0);
+    assert!(text(&chk_max).0.contains("\"ok\":true") && text(&chk_max).0.contains("\"cost\":33"));
+
+    // 3. UNSAT (principio del palomar en `all_different`: 4 variables en [1, 3]) + `--core` con `label`.
+    let unsat_json = r#"{
+      "variables": [
+        {"name": "c", "type": "int", "min": 1, "max": 3, "count": 4},
+        {"name": "extra", "type": "bool"}
+      ],
+      "constraints": [
+        {"type": "at_least", "vars": ["extra"], "k": 1, "label": "ruido"},
+        {"type": "all_different", "vars": ["c_0", "c_1", "c_2", "c_3"], "label": "palomar_salas"}
+      ]
+    }"#;
+    let unsat_path = scratch.file("unsat.json", unsat_json);
+    let unsat_out = motor(&["solve", &unsat_path, "--no-verify", "--core", "--json"]);
+    let (unsat_line, unsat_err) = text(&unsat_out);
+    assert_eq!(unsat_out.status.code(), Some(20), "{unsat_line}\n{unsat_err}");
+    assert!(unsat_line.contains("\"status\":\"UNSAT\""), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_labels\":[\"palomar_salas\"]"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_minimal\":true"), "{unsat_line}");
+    assert!(!unsat_line.contains("\"values\":"), "{unsat_line}");
+
+    // 4. JSON malformado, rangos invalidos, variables inexistentes y tipos incorrectos -> rc=1 en solve, rc=2 en check.
+    let bad_cases = [
+        ("malformed.json", "{ \"variables\": [ }", &["linea 1", "Sugerencia:"][..]),
+        ("bad_range.json", r#"{"variables":[{"name":"x","type":"int","min":8,"max":3}],"constraints":[]}"#, &["min (8) > max (3)", "Sugerencia:"][..]),
+        ("missing_var.json", r#"{"variables":[{"name":"x","type":"bool"}],"constraints":[{"type":"implies","if":"x","then":"z"}]}"#, &["'z'", "Sugerencia:"][..]),
+        ("wrong_type.json", r#"{"variables":[{"name":"x","type":"int","min":0,"max":3}],"constraints":[{"type":"at_most","vars":["x"],"k":1}]}"#, &["'x'", "bool", "Sugerencia:"][..]),
+    ];
+    for (name, content, needles) in bad_cases {
+        let p = scratch.file(name, content);
+        let s_out = motor(&["solve", &p, "--no-verify", "--json"]);
+        let s_line = text(&s_out).0;
+        assert_eq!(s_out.status.code(), Some(1), "{name}: {s_line}");
+        assert!(s_line.contains("\"schema\":1") && s_line.contains("\"status\":\"ERROR\""), "{name}: {s_line}");
+        for needle in needles {
+            assert!(s_line.contains(needle), "{name}: faltaba '{needle}' en {s_line}");
+        }
+        let c_out = motor(&["check", &p, &sched_sol_path, "--json"]);
+        let c_line = text(&c_out).0;
+        assert_eq!(c_out.status.code(), Some(2), "{name}: {c_line}");
+        assert!(c_line.contains("\"schema\":1") && c_line.contains("\"status\":\"ERROR\""), "{name}: {c_line}");
+    }
+    // Solucion con valor entero fuera de dominio en `check` -> rc=2 con mensaje accionable.
+    let oob_sol = scratch.file(
+        "oob_sol.json",
+        r#"{"x":99,"y":2,"flag":true}"#,
+    );
+    let chk_oob = motor(&["check", &max_path, &oob_sol, "--json"]);
+    assert_eq!(chk_oob.status.code(), Some(2));
+    let oob_line = text(&chk_oob).0;
+    assert!(oob_line.contains("fuera de su dominio [2, 6]") && oob_line.contains("Sugerencia:"), "{oob_line}");
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn b6_json_models_optimum_and_unsat_are_certified_by_veripb() {
+    let scratch = Scratch::new("b6_veripb");
+
+    // 1. Modelo JSON con objetivo `max`, `all_different`, `no_overlap` e `implies` -> OPTIMUM certificado por VeriPB.
+    let opt_json = r#"{
+      "variables": [
+        {"name": "s1", "type": "int", "min": 0, "max": 8},
+        {"name": "s2", "type": "int", "min": 0, "max": 8},
+        {"name": "c", "type": "int", "min": 1, "max": 3, "count": 3},
+        {"name": "b", "type": "bool"}
+      ],
+      "constraints": [
+        {"type": "no_overlap", "tasks": [{"start": "s1", "duration": 3}, {"start": "s2", "duration": 4}], "label": "no_solape"},
+        {"type": "all_different", "vars": ["c_0", "c_1", "c_2"], "label": "colores"},
+        {"type": "implies", "if": "b", "then": {"type": "linear", "terms": [{"var": "s1", "coeff": 1}], "op": "<=", "rhs": 2}}
+      ],
+      "objective": {
+        "sense": "max",
+        "terms": [{"var": "s1", "coeff": 2}, {"var": "s2", "coeff": 1}, {"var": "b", "coeff": 5}]
+      }
+    }"#;
+    let opt_path = scratch.file("opt.json", opt_json);
+    let out_opt = motor(&["solve", &opt_path, "--json"]);
+    let (opt_line, opt_err) = text(&out_opt);
+    assert_eq!(out_opt.status.code(), Some(30), "{opt_line}\n{opt_err}");
+    assert!(opt_line.contains("\"proof_checked\":true"), "{opt_line}");
+    assert!(opt_line.contains("\"model_checked\":true"), "{opt_line}");
+    assert!(opt_line.contains("\"values\":{"), "{opt_line}");
+    // Max: con b=false, s1=8, s2=0..4 -> s1=8, s2=4 => 16 + 4 = 20;
+    // con b=true, s1<=2 -> s1=2, s2=8 => 4 + 8 + 5 = 17 < 20. Optimo = 20.
+    assert!(opt_line.contains("\"cost\":20") && opt_line.contains("\"lower_bound\":20"), "{opt_line}");
+
+    // 2. Modelo JSON UNSAT (`all_different` palomar) certificado por VeriPB con `--core`.
+    let unsat_json = r#"{
+      "variables": [{"name": "v", "type": "int", "min": 1, "max": 3, "count": 4}],
+      "constraints": [
+        {"type": "all_different", "vars": ["v_0", "v_1", "v_2", "v_3"], "label": "palomar"}
+      ]
+    }"#;
+    let unsat_path = scratch.file("unsat.json", unsat_json);
+    let out_unsat = motor(&["solve", &unsat_path, "--core", "--json"]);
+    let (unsat_line, unsat_err) = text(&out_unsat);
+    assert_eq!(out_unsat.status.code(), Some(20), "{unsat_line}\n{unsat_err}");
+    assert!(unsat_line.contains("\"proof_checked\":true"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_labels\":[\"palomar\"]"), "{unsat_line}");
+}

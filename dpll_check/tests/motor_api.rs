@@ -584,3 +584,79 @@ fn b7_api_actionable_errors_and_structured_warnings() {
     assert!(clean_sol.warnings.is_empty());
     assert!(clean_sol.to_json().contains("\"warnings\":[]"), "{}", clean_sol.to_json());
 }
+
+#[test]
+fn b6_api_json_model_supports_feasibility_optimization_and_named_values() {
+    use motor_core::solver::NamedValue;
+
+    // 1. Factibilidad pura (sin objetivo ni blandas) -> Status::Sat, cost = None, values con nombres originales.
+    let sat_prob = Problem::json(
+        r#"{
+          "variables": [
+            {"name": "a", "type": "bool"},
+            {"name": "b", "type": "bool"},
+            {"name": "slot", "type": "int", "min": 1, "max": 3, "count": 3}
+          ],
+          "constraints": [
+            {"type": "implies", "if": "a", "then": "b"},
+            {"type": "at_least", "vars": ["a"], "k": 1},
+            {"type": "all_different", "vars": ["slot_0", "slot_1", "slot_2"]}
+          ]
+        }"#,
+    )
+    .unwrap();
+    assert!(sat_prob.is_json_model());
+    assert!(sat_prob.warnings().is_empty());
+    let sat_sol = solve(&sat_prob, &unchecked()).unwrap();
+    assert_eq!(sat_sol.status, Status::Sat);
+    assert_eq!(sat_sol.exit_code(), 10);
+    assert_eq!(sat_sol.cost, None);
+    assert!(sat_sol.model_checked);
+    let vals = sat_sol.values.as_ref().expect("esperados valores con nombres originales");
+    assert_eq!(vals[0], ("a".into(), NamedValue::Bool(true)));
+    assert_eq!(vals[1], ("b".into(), NamedValue::Bool(true)));
+    let slots: Vec<i64> = vals[2..5]
+        .iter()
+        .map(|(_, v)| match *v {
+            NamedValue::Int(n) => n,
+            _ => panic!("esperado entero"),
+        })
+        .collect();
+    assert!(slots.iter().all(|&x| (1..=3).contains(&x)));
+    assert_ne!(slots[0], slots[1]);
+    assert_ne!(slots[0], slots[2]);
+    assert_ne!(slots[1], slots[2]);
+    let json = sat_sol.to_json();
+    assert!(json.contains("\"schema\":1") && json.contains("\"values\":{\"a\":true,\"b\":true,"), "{json}");
+
+    // 2. Optimizacion `min` con variable entera de rango desplazamiento (min=5, max=10) -> offset exacto.
+    let opt_prob = Problem::json(
+        r#"{
+          "variables": [
+            {"name": "t1", "type": "int", "min": 5, "max": 10},
+            {"name": "t2", "type": "int", "min": 5, "max": 10}
+          ],
+          "constraints": [
+            {"type": "no_overlap", "tasks": [{"start": "t1", "duration": 3}, {"start": "t2", "duration": 2}]}
+          ],
+          "objective": {
+            "sense": "min",
+            "terms": [{"var": "t1", "coeff": 2}, {"var": "t2", "coeff": 1}]
+          }
+        }"#,
+    )
+    .unwrap();
+    // Min 2*t1 + t2 con t1,t2 >= 5 y no solape (d1=3, d2=2):
+    // t1=5, t2=8 => 10 + 8 = 18; t2=5, t1=7 => 14 + 5 = 19. Optimo = 18 en (t1=5, t2=8).
+    let opt_sol = solve(&opt_prob, &unchecked()).unwrap();
+    assert_eq!(opt_sol.status, Status::Optimum);
+    assert_eq!(opt_sol.cost, Some(18));
+    assert_eq!(opt_sol.lower_bound, Some(18));
+    assert_eq!(
+        opt_sol.values,
+        Some(vec![
+            ("t1".into(), NamedValue::Int(5)),
+            ("t2".into(), NamedValue::Int(8)),
+        ])
+    );
+}

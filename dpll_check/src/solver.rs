@@ -29,6 +29,8 @@ use crate::hybrid::cdcl::{CoreProbeResult, CubeFilter, IncrementalCoreSolver, Re
 use crate::hybrid::proof::PbProof;
 use crate::hybrid::{self, verify_model, HybridConfig, CongruenceStats, ParityStats, SolveStats, SymmetryStats};
 use crate::cutting_planes::{self, CpOutcome, OpbCoreProbe, OpbProofWriter};
+use crate::json_model::{self, CompiledJsonModel};
+pub use crate::json_model::NamedValue;
 use crate::opb;
 use crate::verifier::{self, ProofCheck};
 use chronos_vfs::{RingWriter, ZstdConfig, ZstdSink};
@@ -392,6 +394,8 @@ pub struct Problem {
     labels: Vec<Option<String>>,
     // Metadatos de reglas blandas (WBO / WCNF) cuando el problema contiene restricciones con peso.
     soft: Option<SoftContext>,
+    // Metadatos de modelado JSON de alto nivel (nombres originales, codificacion entera, sentido min/max).
+    json_model: Option<CompiledJsonModel>,
     // Avisos no fatales recopilados al leer o validar el problema.
     warnings: Vec<Warning>,
     // VeriPB lee el fichero original, no una copia escrita por este programa.
@@ -406,7 +410,7 @@ impl Problem {
             )));
         }
         let warnings = analyze_cnf_formula_warnings(&formula);
-        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), soft: None, warnings, file: None })
+        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), soft: None, json_model: None, warnings, file: None })
     }
     /// Restricciones lineales y objetivo opcional.
     pub fn pb(problem: opb::Problem) -> Result<Self, SolveError> {
@@ -422,7 +426,7 @@ impl Problem {
             }
         }
         let warnings = opb::analyze_pb_warnings(&problem);
-        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), soft: None, warnings, file: None })
+        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), soft: None, json_model: None, warnings, file: None })
     }
     /// Texto en formato DIMACS CNF (con soporte de etiquetas `c @label <nombre>`).
     pub fn dimacs(text: &str) -> Result<Self, SolveError> {
@@ -476,6 +480,46 @@ impl Problem {
     /// Alias explicito de [`Self::opb`] para formato WBO con restricciones blandas con peso.
     pub fn wbo(text: &str) -> Result<Self, SolveError> {
         Self::opb(text)
+    }
+    /// Texto en formato JSON de alto nivel (variables `bool`/`int`, restricciones `linear`,
+    /// `at_most`/`at_least`/`exactly`, `all_different`, `implies`, `no_overlap`, objetivo `min`/`max`).
+    pub fn json(text: &str) -> Result<Self, SolveError> {
+        let parsed = json_model::parse_json_model(text).map_err(SolveError::Input)?;
+        let compiled = json_model::compile_json_model(parsed).map_err(SolveError::Input)?;
+        let (pb, hard_labels, hard_constraints, soft_aux_vars) =
+            opb::compile_wbo_to_pb(&compiled.wbo).map_err(SolveError::Input)?;
+        let mut problem = Self::pb(pb)?;
+        problem.labels = hard_labels;
+        problem.warnings = compiled.wbo.warnings.clone();
+        if compiled.wbo.has_soft {
+            let rules = compiled
+                .wbo
+                .soft
+                .iter()
+                .cloned()
+                .zip(soft_aux_vars)
+                .map(|(s, aux_var)| SoftRule {
+                    index: s.index,
+                    weight: s.weight,
+                    label: s.label,
+                    aux_var,
+                    check: SoftCheck::Pb {
+                        terms: s.terms,
+                        relation: s.relation,
+                        bound: s.bound,
+                    },
+                })
+                .collect();
+            problem.soft = Some(SoftContext {
+                user_variables: compiled.wbo.variables,
+                hard_constraints,
+                base_objective: compiled.wbo.objective.clone(),
+                rules,
+                dimacs_model: false,
+            });
+        }
+        problem.json_model = Some(compiled);
+        Ok(problem)
     }
     /// Texto en formato WCNF (MaxSAT 2022 `h ... 0` / `<peso> ... 0` o `p wcnf ... [<top>]`),
     /// con soporte de etiquetas `c @label <nombre>`.
@@ -538,13 +582,15 @@ impl Problem {
         });
         Ok(problem)
     }
-    /// Lee un fichero: OPB/WBO si termina en `.opb` o `.wbo`, WCNF si termina en `.wcnf` o tiene
-    /// formato MaxSAT 2022 (`h ... 0` / `p wcnf`), y DIMACS CNF en cualquier otro caso.
+    /// Lee un fichero: JSON de alto nivel si termina en `.json`, OPB/WBO si termina en `.opb` o `.wbo`,
+    /// WCNF si termina en `.wcnf` o tiene formato MaxSAT 2022 (`h ... 0` / `p wcnf`), y DIMACS CNF en otro caso.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SolveError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(at_path(path))?;
         let ext = path.extension().and_then(|e| e.to_str());
-        let parsed = if ext.is_some_and(|e| e.eq_ignore_ascii_case("opb") || e.eq_ignore_ascii_case("wbo")) {
+        let parsed = if ext.is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            Self::json(&text)
+        } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("opb") || e.eq_ignore_ascii_case("wbo")) {
             Self::opb(&text)
         } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("wcnf")) || looks_like_wcnf(&text) {
             Self::wcnf(&text)
@@ -588,6 +634,10 @@ impl Problem {
     /// Avisos no fatales detectados durante la lectura o analisis del problema.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
+    }
+    /// `true` si el problema proviene de un modelo JSON de alto nivel (con nombres de variables).
+    pub fn is_json_model(&self) -> bool {
+        self.json_model.is_some()
     }
 }
 
@@ -778,6 +828,8 @@ pub struct Solution {
     pub core_minimal: bool,
     /// Reglas blandas incumplidas por el modelo (WBO / WCNF), o `None` si no hay reglas blandas o modelo.
     pub soft_violated: Option<Vec<SoftViolation>>,
+    /// Valores decodificados por nombre original cuando el problema proviene de un modelo JSON de alto nivel.
+    pub values: Option<Vec<(String, NamedValue)>>,
     /// Avisos no fatales detectados durante la lectura o analisis del problema.
     pub warnings: Vec<Warning>,
     /// El modelo se evaluo contra el problema.
@@ -876,11 +928,15 @@ impl Solution {
             None => "null".to_owned(),
         };
         let warnings = warnings_to_json(&self.warnings);
+        let values_fragment = match &self.values {
+            Some(vals) => format!(",\"values\":{}", json_model::values_to_json(vals, json_string)),
+            None => String::new(),
+        };
         let stats = &self.stats;
         let lns_first_ms = stats.lns_first_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}"));
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"soft_violated\":{soft_violated},\"warnings\":{warnings},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"soft_violated\":{soft_violated},\"warnings\":{warnings}{values_fragment},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
             self.model_checked, self.proof_checked, JSON_SCHEMA_VERSION, self.core_minimal, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
@@ -1067,7 +1123,7 @@ impl Context<'_> {
         stats.trace_truncated = self.gauge.truncated.load(Ordering::Relaxed);
         Solution {
             status, model: None, cost: None, lower_bound: None, unsat_core: None, core_labels: None, core_minimal: false,
-            soft_violated: None, warnings: self.warnings.to_vec(), model_checked: false, proof_checked: false, halt,
+            soft_violated: None, values: None, warnings: self.warnings.to_vec(), model_checked: false, proof_checked: false, halt,
             proof: None, elapsed: self.started.elapsed(), stats,
         }
     }
@@ -1126,7 +1182,15 @@ fn run(problem: &Problem, options: &Options, mut extras: Extras<'_>) -> Result<S
         let result = match &problem.instance {
             Instance::Cnf(formula) => run_cnf(formula, &problem.labels, &hint, problem.file.as_deref(), &context, extras),
             Instance::Pb(instance) if extras.filter.is_none() && extras.recube.is_none() => {
-                run_pb(instance, &problem.labels, problem.soft.as_ref(), &hint, problem.file.as_deref(), &context)
+                run_pb(
+                    instance,
+                    &problem.labels,
+                    problem.soft.as_ref(),
+                    problem.json_model.as_ref(),
+                    &hint,
+                    problem.file.as_deref(),
+                    &context,
+                )
             }
             Instance::Pb(_) => invalid("recubing y el prefiltro no admiten un .opb"),
         };
@@ -1881,6 +1945,7 @@ struct BestPb {
     cost: i128,
     pb_cost: i128,
     soft_violated: Option<Vec<SoftViolation>>,
+    values: Option<Vec<(String, NamedValue)>>,
 }
 
 fn build_best_pb(
@@ -1888,9 +1953,29 @@ fn build_best_pb(
     model: &[bool],
     pb_cost: i128,
     soft: Option<&SoftContext>,
+    json_ctx: Option<&CompiledJsonModel>,
 ) -> BestPb {
     let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables);
     let projected = signed_vars(user_vars, model);
+    if let Some(jm) = json_ctx {
+        let named = jm.decode_values(model);
+        let raw_vals: Vec<NamedValue> = named.iter().map(|(_, v)| *v).collect();
+        let eval = json_model::evaluate_json_model(&jm.model, &raw_vals, 1);
+        let exact_cost = eval.cost.unwrap_or(0);
+        let soft_violated = eval.soft_violated.map(|items| {
+            items
+                .into_iter()
+                .map(|s| SoftViolation { index: s.index, weight: s.weight, label: s.label })
+                .collect()
+        });
+        return BestPb {
+            model: projected,
+            cost: exact_cost,
+            pb_cost,
+            soft_violated,
+            values: Some(named),
+        };
+    }
     if let Some(sc) = soft {
         let (exact_cost, violated) = sc.evaluate(model);
         BestPb {
@@ -1898,6 +1983,7 @@ fn build_best_pb(
             cost: exact_cost,
             pb_cost,
             soft_violated: Some(violated),
+            values: None,
         }
     } else {
         BestPb {
@@ -1905,8 +1991,26 @@ fn build_best_pb(
             cost: pb_cost,
             pb_cost,
             soft_violated: None,
+            values: None,
         }
     }
+}
+
+fn model_satisfies_pb_and_json(
+    problem: &opb::Problem,
+    model: &[bool],
+    json_ctx: Option<&CompiledJsonModel>,
+) -> bool {
+    if !opb::satisfies(problem, model) {
+        return false;
+    }
+    if let Some(jm) = json_ctx {
+        let named = jm.decode_values(model);
+        if !json_model::satisfies_json_model(&jm.model, &named) {
+            return false;
+        }
+    }
+    true
 }
 
 fn extract_pb_core_for_hard(
@@ -2002,6 +2106,7 @@ fn run_pb_cutting_planes(
     problem: &opb::Problem,
     labels: &[Option<String>],
     soft: Option<&SoftContext>,
+    json_ctx: Option<&CompiledJsonModel>,
     hint: &[i32],
     file: Option<&Path>,
     context: &Context<'_>,
@@ -2015,13 +2120,14 @@ fn run_pb_cutting_planes(
     let compressed = options.proof.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "zst"));
     let trace = workspace.as_ref().map(|ws| ws.0.join(if compressed { "f.pbp.zst" } else { "f.pbp" }));
     let objective = problem.objective.is_some();
-    let has_cost = objective || soft.is_some();
-    // Cuando hay reglas blandas, VeriPB verifica la traduccion OPB estandar escrita en el workspace.
-    let pb_file = if soft.is_some() { None } else { file };
+    let has_cost = objective || soft.is_some() || json_ctx.is_some_and(|jm| jm.has_objective);
+    // Cuando hay reglas blandas o modelo JSON, VeriPB verifica la traduccion OPB escrita en el workspace.
+    let pb_file = if soft.is_some() || json_ctx.is_some() { None } else { file };
     let (pb_hint, hint_candidates) = build_pb_hint_candidates(problem, hint, soft);
-    let mut improved_cb = |cost: i128| {
+    let mut improved_cb = |pb_cost: i128| {
         if let Some(handler) = &options.on_event {
-            handler(&Event::Improved { cost });
+            let user_cost = json_ctx.map_or(pb_cost, |jm| jm.user_cost_from_internal(pb_cost));
+            handler(&Event::Improved { cost: user_cost });
         }
     };
     let lns_seed = options.seed.unwrap_or(0x9e37_79b9_7f4a_7c15);
@@ -2077,29 +2183,34 @@ fn run_pb_cutting_planes(
     let root_lb = cp_stats.lower_bound;
     let (best, refuted, stopped, stopped_lb) = match outcome {
         CpOutcome::Sat(model) => {
-            if !opb::satisfies(problem, &model) {
+            if !model_satisfies_pb_and_json(problem, &model, json_ctx) {
                 let halt = Halt::Rejected("el modelo no cumple las restricciones del fichero".into());
                 return Ok(context.finish(stats, Status::Unknown, Some(halt)));
             }
-            (Some(build_best_pb(problem, &model, 0, soft)), false, false, None)
+            (Some(build_best_pb(problem, &model, 0, soft, json_ctx)), false, false, None)
         }
         CpOutcome::Unsat => (None, true, false, None),
         CpOutcome::Optimum { model, cost } => {
-            if !opb::satisfies(problem, &model) {
+            if !model_satisfies_pb_and_json(problem, &model, json_ctx) {
                 let halt = Halt::Rejected("el modelo optimo no cumple las restricciones del fichero".into());
                 return Ok(context.finish(stats, Status::Unknown, Some(halt)));
             }
-            let built = build_best_pb(problem, &model, cost, soft);
+            let built = build_best_pb(problem, &model, cost, soft, json_ctx);
             let lb = built.cost;
             (Some(built), true, false, Some(lb))
         }
         CpOutcome::Stopped { best, lower_bound } => {
-            let best_built = best.and_then(|(m, c)| opb::satisfies(problem, &m).then(|| build_best_pb(problem, &m, c, soft)));
+            let best_built = best.and_then(|(m, c)| {
+                model_satisfies_pb_and_json(problem, &m, json_ctx)
+                    .then(|| build_best_pb(problem, &m, c, soft, json_ctx))
+            });
             (best_built, false, true, lower_bound)
         }
     };
     let attach_best = |solution: &mut Solution, best: Option<BestPb>, lb: Option<i128>| {
-        solution.lower_bound = if has_cost {
+        solution.lower_bound = if let Some(jm) = json_ctx {
+            jm.user_lower_bound(lb, best.as_ref().map(|b| b.cost), false)
+        } else if has_cost {
             match (lb, &best) {
                 (Some(l), Some(b)) => Some(l.min(b.cost)),
                 (l, _) => l,
@@ -2111,6 +2222,7 @@ fn run_pb_cutting_planes(
             solution.model = Some(b.model);
             solution.cost = has_cost.then_some(b.cost);
             solution.soft_violated = b.soft_violated;
+            solution.values = b.values;
             solution.model_checked = true;
         }
     };
@@ -2154,8 +2266,11 @@ fn run_pb_cutting_planes(
             }
         }
     }
-    let trivial_soft_optimum = best.is_some() && !refuted && soft.is_some() && !objective;
-    let status = match (&best, refuted || trivial_soft_optimum) {
+    let trivial_optimum = best.is_some()
+        && !refuted
+        && !objective
+        && (soft.is_some() || json_ctx.is_some_and(|jm| jm.has_objective));
+    let status = match (&best, refuted || trivial_optimum) {
         (None, _) => Status::Unsat,
         (Some(_), false) => Status::Sat,
         (Some(_), true) => Status::Optimum,
@@ -2171,6 +2286,7 @@ fn run_pb_cutting_planes(
         solution.cost = has_cost.then_some(b.cost);
         solution.lower_bound = if status == Status::Optimum { Some(b.cost) } else { None };
         solution.soft_violated = b.soft_violated;
+        solution.values = b.values;
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
         apply_core_result(&mut solution, extract_pb_core_for_hard(problem, soft, context), labels);
@@ -2183,6 +2299,7 @@ fn run_pb(
     problem: &opb::Problem,
     labels: &[Option<String>],
     soft: Option<&SoftContext>,
+    json_ctx: Option<&CompiledJsonModel>,
     hint: &[i32],
     file: Option<&Path>,
     context: &Context<'_>,
@@ -2191,7 +2308,7 @@ fn run_pb(
     // Sin `--cnf`, resolvemos y certificamos OPB directamente con Planos de Corte + `veripb --opb`
     // (sin bit-blasting y sin el traductor CNF en la base de confianza).
     if options.cnf.is_none() {
-        return run_pb_cutting_planes(problem, labels, soft, hint, file, context);
+        return run_pb_cutting_planes(problem, labels, soft, json_ctx, hint, file, context);
     }
     let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables);
     let visible_constraints = soft.map_or(problem.constraints.len(), |sc| sc.hard_constraints + sc.rules.len());
@@ -2206,11 +2323,11 @@ fn run_pb(
     let mut best: Option<BestPb> = None;
     let root_lb = cutting_planes::objective_lower_bound(problem);
     let objective = problem.objective.is_some();
-    let has_cost = objective || soft.is_some();
+    let has_cost = objective || soft.is_some() || json_ctx.is_some_and(|jm| jm.has_objective);
     if let Some(cost_terms) = &problem.objective {
         let mut best_hint: Option<(Vec<bool>, i128)> = None;
         for cand in &hint_candidates {
-            if cand.len() > problem.variables as usize && opb::satisfies(problem, cand) {
+            if cand.len() > problem.variables as usize && model_satisfies_pb_and_json(problem, cand, json_ctx) {
                 let pb_cost = opb::evaluate(cost_terms, cand);
                 if best_hint.as_ref().is_none_or(|&(_, prev)| pb_cost < prev) {
                     best_hint = Some((cand.clone(), pb_cost));
@@ -2218,18 +2335,20 @@ fn run_pb(
             }
         }
         if let Some((model, pb_cost)) = best_hint {
-            let built = build_best_pb(problem, &model, pb_cost, soft);
+            let built = build_best_pb(problem, &model, pb_cost, soft, json_ctx);
             if let Some(handler) = &options.on_event {
                 handler(&Event::Improved { cost: built.cost });
             }
-            bound = Some(pb_cost.min(built.cost) - 1);
+            bound = Some(pb_cost - 1);
             best = Some(built);
         }
     }
     // Una solucion comprobada sigue siendo valida; lo que puede faltar es probar que es optima.
     let finish = |stats: Stats, best: Option<BestPb>, halt: Halt| {
         let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
-        solution.lower_bound = if has_cost {
+        solution.lower_bound = if let Some(jm) = json_ctx {
+            jm.user_lower_bound(root_lb, best.as_ref().map(|b| b.cost), false)
+        } else if has_cost {
             match (root_lb, &best) {
                 (Some(lb), Some(b)) => Some(lb.min(b.cost)),
                 (lb, _) => lb,
@@ -2241,6 +2360,7 @@ fn run_pb(
             solution.model = Some(b.model);
             solution.cost = has_cost.then_some(b.cost);
             solution.soft_violated = b.soft_violated;
+            solution.values = b.values;
             solution.model_checked = true;
         }
         solution
@@ -2275,12 +2395,12 @@ fn run_pb(
         for literal in literals {
             model[literal.unsigned_abs() as usize] = literal > 0;
         }
-        if !opb::satisfies(problem, &model) {
+        if !model_satisfies_pb_and_json(problem, &model, json_ctx) {
             let halt = Halt::Rejected("el modelo no cumple las restricciones del fichero".into());
             return Ok(context.finish(stats, Status::Unknown, Some(halt)));
         }
         let Some(cost_terms) = &problem.objective else {
-            best = Some(build_best_pb(problem, &model, 0, soft));
+            best = Some(build_best_pb(problem, &model, 0, soft, json_ctx));
             break false;
         };
         let pb_cost = opb::evaluate(cost_terms, &model);
@@ -2288,11 +2408,11 @@ fn run_pb(
             let halt = Halt::Rejected("el modelo no mejora el coste exigido".into());
             return Ok(context.finish(stats, Status::Unknown, Some(halt)));
         }
-        let built = build_best_pb(problem, &model, pb_cost, soft);
+        let built = build_best_pb(problem, &model, pb_cost, soft, json_ctx);
         if let Some(handler) = &options.on_event {
             handler(&Event::Improved { cost: built.cost });
         }
-        bound = Some(pb_cost.min(built.cost) - 1);
+        bound = Some(pb_cost - 1);
         best = Some(built);
     };
     if refuted && context.certify {
@@ -2300,8 +2420,11 @@ fn run_pb(
             return Ok(finish(stats, best, halt));
         }
     }
-    let trivial_soft_optimum = best.is_some() && !refuted && soft.is_some() && !objective;
-    let status = match (&best, refuted || trivial_soft_optimum) {
+    let trivial_optimum = best.is_some()
+        && !refuted
+        && !objective
+        && (soft.is_some() || json_ctx.is_some_and(|jm| jm.has_objective));
+    let status = match (&best, refuted || trivial_optimum) {
         (None, _) => Status::Unsat,
         (Some(_), false) => Status::Sat,
         (Some(_), true) => Status::Optimum,
@@ -2314,6 +2437,7 @@ fn run_pb(
         solution.cost = has_cost.then_some(b.cost);
         solution.lower_bound = if status == Status::Optimum { Some(b.cost) } else { None };
         solution.soft_violated = b.soft_violated;
+        solution.values = b.values;
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
         apply_core_result(&mut solution, extract_pb_core_for_hard(problem, soft, context), labels);
