@@ -74,7 +74,9 @@ queda certificado y se avisa. Cómo instalar VeriPB: [`dpll_check/README.md`](dp
 
 ## Versiones publicadas
 
-- [`v0.2.4`](https://github.com/yemsy26/Sat-hibrido-rust/releases/tag/v0.2.4): la versión actual. Más óptimos de `.opb`
+- [`v0.2.5`](https://github.com/yemsy26/Sat-hibrido-rust/releases/tag/v0.2.5): la versión actual. Mejores soluciones en `.opb`
+  grandes, WCNF, WBO, modelos JSON, `motor check`, `--hint` y `--core` más pequeño.
+- [`v0.2.4`](https://github.com/yemsy26/Sat-hibrido-rust/releases/tag/v0.2.4): Más óptimos de `.opb`
   demostrados, `lower_bound`, `--core` y mejor coloreado.
 - [`v0.2.3`](https://github.com/yemsy26/Sat-hibrido-rust/releases/tag/v0.2.3): Un `.opb` se
   resuelve por planos de corte y VeriPB lo comprueba contra el propio `.opb`; el CNF no cambia.
