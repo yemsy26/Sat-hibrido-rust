@@ -690,8 +690,11 @@ fn flip_terms_checked(terms: &[(i64, i32)], bound: i64) -> Result<(Vec<(i64, i32
 /// Compila un [`WboProblem`] a un [`Problem`] OPB estandar (`>=`), colocando primero todas las
 /// restricciones duras (devolviendo sus etiquetas 1-a-1 y su recuento `hard_count`) y luego
 /// relajando cada restriccion blanda no tautologica con una variable auxiliar `r_k` de peso `w_k`
-/// sumada al objetivo `min:`.
-pub fn compile_wbo_to_pb(wbo: &WboProblem) -> Result<(Problem, Vec<Option<String>>, usize), String> {
+/// sumada al objetivo `min:` (devolviendo tambien el identificador `Some(r_k)` o `None` por cada
+/// restriccion blanda de `wbo.soft`).
+pub fn compile_wbo_to_pb(
+    wbo: &WboProblem,
+) -> Result<(Problem, Vec<Option<String>>, usize, Vec<Option<u32>>), String> {
     let mut pb = Problem {
         variables: wbo.variables,
         objective: wbo.objective.clone(),
@@ -720,10 +723,11 @@ pub fn compile_wbo_to_pb(wbo: &WboProblem) -> Result<(Problem, Vec<Option<String
         }
     }
     let hard_count = pb.constraints.len();
+    let mut soft_aux_vars: Vec<Option<u32>> = vec![None; wbo.soft.len()];
 
     if wbo.has_soft && !wbo.soft.is_empty() {
         let mut obj = pb.objective.take().unwrap_or_default();
-        for s in &wbo.soft {
+        for (idx, s) in wbo.soft.iter().enumerate() {
             let mut relaxed_rows: Vec<(Vec<(i64, i32)>, i64, i64)> = Vec::new();
             match s.relation {
                 Relation::Ge => {
@@ -760,6 +764,7 @@ pub fn compile_wbo_to_pb(wbo: &WboProblem) -> Result<(Problem, Vec<Option<String
                 .ok_or_else(|| "demasiadas variables al codificar restricciones blandas".to_string())?;
             let aux_lit = i32::try_from(pb.variables)
                 .map_err(|_| "demasiadas variables al codificar restricciones blandas".to_string())?;
+            soft_aux_vars[idx] = Some(pb.variables);
             for (mut terms, degree, big_m) in relaxed_rows {
                 terms.push((big_m, aux_lit));
                 pb.constraints.push(Constraint { terms, degree });
@@ -769,7 +774,7 @@ pub fn compile_wbo_to_pb(wbo: &WboProblem) -> Result<(Problem, Vec<Option<String
         pb.objective = (!obj.is_empty()).then_some(obj);
     }
 
-    Ok((pb, hard_labels, hard_count))
+    Ok((pb, hard_labels, hard_count, soft_aux_vars))
 }
 
 /// Parsea un fichero `.opb` conservando cada restriccion original (`>=`, `<=`, `=`), su indice

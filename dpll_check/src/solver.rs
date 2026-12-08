@@ -97,6 +97,121 @@ impl StopToken {
     }
 }
 
+/// Parsea un literal de modelo en formato PB (`x1`, `+x1`, `-x1`, `~x1`) o DIMACS (`1`, `+1`, `-1`).
+fn parse_model_literal(token: &str) -> Option<(u32, bool)> {
+    if let Some((val, rest)) = token
+        .strip_prefix("-x")
+        .or_else(|| token.strip_prefix("~x"))
+        .map(|r| (false, r))
+        .or_else(|| token.strip_prefix("+x").or_else(|| token.strip_prefix('x')).map(|r| (true, r)))
+    {
+        let id: u32 = rest.parse().ok()?;
+        return (id > 0 && id <= i32::MAX as u32).then_some((id, val));
+    }
+    let lit: i32 = token.parse().ok()?;
+    if lit == 0 || lit == i32::MIN {
+        return None;
+    }
+    Some((lit.unsigned_abs(), lit > 0))
+}
+
+/// Parsea una asignacion parcial o completa en formato flexible DIMACS (`v 1 -2 0`) o PB
+/// (`v x1 -x2 +x3 ~x4`), ignorando comentarios/cabeceras (`c`, `*`, `s `, `o `).
+/// Devuelve `(literales_deduplicados, vio_linea_v)` o un mensaje de error si hay tokens
+/// malformados o asignaciones contradictorias.
+pub fn parse_model_literals(text: &str) -> Result<(Vec<i32>, bool), String> {
+    let mut seen: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut literals: Vec<i32> = Vec::new();
+    let mut saw_v_line = false;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('*')
+            || line == "c"
+            || line.starts_with("c ")
+            || line.starts_with("c\t")
+            || line.starts_with("s ")
+            || line.starts_with("o ")
+        {
+            continue;
+        }
+        let body = if line == "v" {
+            saw_v_line = true;
+            ""
+        } else if let Some(rest) = line.strip_prefix('v').filter(|r| r.starts_with(char::is_whitespace)) {
+            saw_v_line = true;
+            rest
+        } else {
+            line
+        };
+        let mut saw_zero = false;
+        for tok in body.split_whitespace() {
+            if saw_zero {
+                return Err(format!("linea {line_no}: token inesperado tras '0': '{tok}'"));
+            }
+            if tok == "0" {
+                saw_zero = true;
+                continue;
+            }
+            let Some((var, val)) = parse_model_literal(tok) else {
+                return Err(format!("linea {line_no}: token de modelo no valido '{tok}'"));
+            };
+            if let Some(&prev) = seen.get(&var) {
+                if prev != val {
+                    return Err(format!("linea {line_no}: asignacion contradictoria para la variable x{var}"));
+                }
+            } else {
+                seen.insert(var, val);
+                let signed = var as i32;
+                literals.push(if val { signed } else { -signed });
+            }
+        }
+    }
+    Ok((literals, saw_v_line))
+}
+
+/// Parsea texto de sugerencia orientativa (`--hint`) en formato DIMACS o PB.
+pub fn parse_hint(text: &str) -> Result<Vec<i32>, SolveError> {
+    parse_model_literals(text).map(|(lits, _)| lits).map_err(SolveError::Input)
+}
+
+/// Lee y parsea un fichero de sugerencia orientativa (`--hint <ruta>`).
+pub fn parse_hint_file(path: impl AsRef<Path>) -> Result<Vec<i32>, SolveError> {
+    let path = path.as_ref();
+    let text = std::fs::read_to_string(path).map_err(at_path(path))?;
+    parse_hint(&text).map_err(|error| SolveError::Input(format!("{}: {error}", path.display())))
+}
+
+fn validate_and_filter_hint(hint: Option<&[i32]>, user_vars: u32) -> Result<Vec<i32>, SolveError> {
+    let Some(raw) = hint else {
+        return Ok(Vec::new());
+    };
+    let mut seen: std::collections::HashMap<u32, bool> = std::collections::HashMap::with_capacity(raw.len());
+    let mut out: Vec<i32> = Vec::with_capacity(raw.len());
+    for &lit in raw {
+        if lit == 0 || lit == i32::MIN {
+            return Err(SolveError::Input(format!("Literal de hint no valido: {lit}")));
+        }
+        let var = lit.unsigned_abs();
+        let val = lit > 0;
+        if let Some(&prev) = seen.get(&var) {
+            if prev != val {
+                return Err(SolveError::Input(format!("Hint contradictorio para la variable x{var}")));
+            }
+            continue;
+        }
+        seen.insert(var, val);
+        if var <= user_vars {
+            out.push(lit);
+        }
+    }
+    Ok(out)
+}
+
 /// Regla blanda incumplida por el modelo encontrado (WBO / WCNF).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SoftViolation {
@@ -121,7 +236,32 @@ struct SoftRule {
     index: usize,
     weight: i64,
     label: Option<String>,
+    aux_var: Option<u32>,
     check: SoftCheck,
+}
+
+impl SoftRule {
+    fn is_satisfied(&self, model: &[bool]) -> bool {
+        match &self.check {
+            SoftCheck::Pb { terms, relation, bound } => {
+                relation.satisfied(opb::evaluate(terms, model), i128::from(*bound))
+            }
+            SoftCheck::Clause(lits) => lits.iter().any(|&lit| {
+                model.get(lit.unsigned_abs() as usize).copied().unwrap_or(false) == (lit > 0)
+            }),
+        }
+    }
+
+    fn all_vars_assigned(&self, assigned: &[Option<bool>]) -> bool {
+        match &self.check {
+            SoftCheck::Pb { terms, .. } => terms.iter().all(|&(_, lit)| {
+                assigned.get(lit.unsigned_abs() as usize).and_then(|v| *v).is_some()
+            }),
+            SoftCheck::Clause(lits) => lits.iter().all(|&lit| {
+                assigned.get(lit.unsigned_abs() as usize).and_then(|v| *v).is_some()
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,15 +281,7 @@ impl SoftContext {
             .map_or(0_i128, |obj| opb::evaluate(obj, model));
         let mut violated = Vec::new();
         for rule in &self.rules {
-            let satisfied = match &rule.check {
-                SoftCheck::Pb { terms, relation, bound } => {
-                    relation.satisfied(opb::evaluate(terms, model), i128::from(*bound))
-                }
-                SoftCheck::Clause(lits) => lits.iter().any(|&lit| {
-                    model.get(lit.unsigned_abs() as usize).copied().unwrap_or(false) == (lit > 0)
-                }),
-            };
-            if !satisfied {
+            if !rule.is_satisfied(model) {
                 total_cost += i128::from(rule.weight);
                 violated.push(SoftViolation {
                     index: rule.index,
@@ -159,6 +291,44 @@ impl SoftContext {
             }
         }
         (total_cost, violated)
+    }
+
+    /// Completa las variables auxiliares de relajacion blanda `r_k` de forma exacta a partir de
+    /// los valores ya asignados en `model[1..=user_variables]`.
+    fn complete_model_aux(&self, model: &mut [bool]) {
+        for rule in &self.rules {
+            if let Some(aux) = rule.aux_var {
+                let violated = !rule.is_satisfied(model);
+                if let Some(slot) = model.get_mut(aux as usize) {
+                    *slot = violated;
+                }
+            }
+        }
+    }
+
+    /// Extiende un hint de variables de usuario con las fases coherentes de las variables
+    /// auxiliares de reglas blandas cuyas variables de usuario esten completamente especificadas.
+    fn extend_hint_literals(&self, user_hint: &[i32]) -> Vec<i32> {
+        let n = self.user_variables as usize;
+        let mut assigned: Vec<Option<bool>> = vec![None; n + 1];
+        let mut model: Vec<bool> = vec![false; n + 1];
+        let mut out: Vec<i32> = Vec::with_capacity(user_hint.len() + self.rules.len());
+        for &lit in user_hint {
+            let v = lit.unsigned_abs() as usize;
+            if v >= 1 && v <= n {
+                assigned[v] = Some(lit > 0);
+                model[v] = lit > 0;
+                out.push(lit);
+            }
+        }
+        for rule in &self.rules {
+            let Some(aux) = rule.aux_var else { continue };
+            if rule.all_vars_assigned(&assigned) {
+                let aux_i32 = aux as i32;
+                out.push(if rule.is_satisfied(&model) { -aux_i32 } else { aux_i32 });
+            }
+        }
+        out
     }
 }
 
@@ -235,17 +405,20 @@ impl Problem {
     /// Texto en formato OPB o WBO extendido (con `* @label <nombre>`, `[<peso>] ... ;` y `soft: [<peso>] ;`).
     pub fn opb(text: &str) -> Result<Self, SolveError> {
         let wbo = opb::parse_wbo(text).map_err(SolveError::Input)?;
-        let (pb, hard_labels, hard_constraints) = opb::compile_wbo_to_pb(&wbo).map_err(SolveError::Input)?;
+        let (pb, hard_labels, hard_constraints, soft_aux_vars) =
+            opb::compile_wbo_to_pb(&wbo).map_err(SolveError::Input)?;
         let mut problem = Self::pb(pb)?;
         problem.labels = hard_labels;
         if wbo.has_soft {
             let rules = wbo
                 .soft
                 .into_iter()
-                .map(|s| SoftRule {
+                .zip(soft_aux_vars)
+                .map(|(s, aux_var)| SoftRule {
                     index: s.index,
                     weight: s.weight,
                     label: s.label,
+                    aux_var,
                     check: SoftCheck::Pb {
                         terms: s.terms,
                         relation: s.relation,
@@ -292,6 +465,7 @@ impl Problem {
         let mut obj: Vec<(i64, i32)> = Vec::new();
         let mut rules: Vec<SoftRule> = Vec::with_capacity(wcnf.soft.len());
         for soft in wcnf.soft {
+            let mut aux_var = None;
             if let Some(norm) = normalize_clause_lits(&soft.literals) {
                 pb.variables = pb
                     .variables
@@ -303,11 +477,13 @@ impl Problem {
                 terms.push((1, aux_lit));
                 pb.constraints.push(opb::Constraint { terms, degree: 1 });
                 obj.push((soft.weight, aux_lit));
+                aux_var = Some(pb.variables);
             }
             rules.push(SoftRule {
                 index: soft.index,
                 weight: soft.weight,
                 label: soft.label,
+                aux_var,
                 check: SoftCheck::Clause(soft.literals),
             });
         }
@@ -459,7 +635,12 @@ pub struct Options {
     /// Presupuesto maximo opcional para la fase `--core` (si `None`, usa el tope por defecto
     /// acotado al tiempo restante menos un margen de seguridad).
     pub core_timeout: Option<Duration>,
+    /// Asignacion orientativa parcial o completa (`--hint`) en literales DIMACS con signo.
+    /// Solo orienta fases/incumbente inicial: nunca se impone como restriccion dura.
+    pub hint: Option<Vec<i32>>,
 }
+/// Alias de [`Options`] para invocacion programatica.
+pub type SolveOptions = Options;
 impl Default for Options {
     fn default() -> Self {
         let hybrid = HybridConfig::default();
@@ -468,6 +649,7 @@ impl Default for Options {
             parity: hybrid.parity, congruence: hybrid.congruence, flips: hybrid.oracle.flips_per_variable, interval: hybrid.reignition_interval,
             seed: None, certify: true, proof: None, cnf: None, proof_cap: None, timeout: None, stop: None,
             on_event: None, progress_interval: None, preprocess_only: false, core: false, core_timeout: None,
+            hint: None,
         }
     }
 }
@@ -857,6 +1039,7 @@ fn run(problem: &Problem, options: &Options, mut extras: Extras<'_>) -> Result<S
     if options.preprocess_only && matches!(problem.instance, Instance::Pb(_)) {
         return invalid("preprocess_only solo admite CNF");
     }
+    let hint = validate_and_filter_hint(options.hint.as_deref(), problem.variables())?;
     if certify {
         verifier::ensure_available().map_err(SolveError::Verifier)?;
     }
@@ -873,9 +1056,9 @@ fn run(problem: &Problem, options: &Options, mut extras: Extras<'_>) -> Result<S
             scope.spawn(move || watch(context, &finished));
         }
         let result = match &problem.instance {
-            Instance::Cnf(formula) => run_cnf(formula, &problem.labels, problem.file.as_deref(), &context, extras),
+            Instance::Cnf(formula) => run_cnf(formula, &problem.labels, &hint, problem.file.as_deref(), &context, extras),
             Instance::Pb(instance) if extras.filter.is_none() && extras.recube.is_none() => {
-                run_pb(instance, &problem.labels, problem.soft.as_ref(), problem.file.as_deref(), &context)
+                run_pb(instance, &problem.labels, problem.soft.as_ref(), &hint, problem.file.as_deref(), &context)
             }
             Instance::Pb(_) => invalid("recubing y el prefiltro no admiten un .opb"),
         };
@@ -933,7 +1116,7 @@ struct Searched {
 
 // Una llamada al solver, en serie o con el enjambre, con traza si hay donde dejarla.
 fn search(
-    formula: &Formula, trace: Option<&Path>, context: &Context<'_>, filter: Option<CubeFilter<'_>>,
+    formula: &Formula, trace: Option<&Path>, hint: &[i32], context: &Context<'_>, filter: Option<CubeFilter<'_>>,
     recube: Option<RecubeConfig>, stats: &mut Stats,
 ) -> Result<Searched, SolveError> {
     let (options, config, observer) = (context.options, context.config(), context.progress);
@@ -945,15 +1128,15 @@ fn search(
         // La traza se abre antes del enjambre y se cierra despues: el compresor tiene que acabar.
         let report = if let Some(path) = trace {
             let mut proof = context.open_trace(path, formula.len())?;
-            let report = hybrid::solve_hybrid_parallel_with_proof(formula, config, swarm, Some(observer), filter, &mut proof);
+            let report = hybrid::solve_hybrid_parallel_with_proof_hint(formula, config, swarm, hint, Some(observer), filter, &mut proof);
             stats.trace_dominances += proof.dominances();
             stats.trace_deletions += proof.deletions();
             proof.finish().map_err(at_path(path))?.sink.close().map_err(at_path(path))?;
             report
         } else if let Some(recube) = recube {
-            hybrid::solve_hybrid_parallel_with_recubing(formula, config, swarm, recube, Some(observer), filter)
+            hybrid::solve_hybrid_parallel_with_recubing_hint(formula, config, swarm, recube, hint, Some(observer), filter)
         } else {
-            hybrid::solve_hybrid_parallel_with_filter(formula, config, swarm, Some(observer), filter)
+            hybrid::solve_hybrid_parallel_with_filter_hint(formula, config, swarm, hint, Some(observer), filter)
         };
         let swarm = &report.swarm;
         (stats.symmetry, stats.parity, stats.congruence) = (report.symmetry, report.parity, report.congruence);
@@ -969,13 +1152,13 @@ fn search(
     }
     let report = if let Some(path) = trace {
         let mut proof = context.open_trace(path, formula.len())?;
-        let report = hybrid::solve_hybrid_observed(formula, config, Some(&mut proof), Some(observer));
+        let report = hybrid::solve_hybrid_observed_with_hint(formula, config, hint, Some(&mut proof), Some(observer));
         stats.trace_dominances += proof.dominances();
         stats.trace_deletions += proof.deletions();
         proof.finish().map_err(at_path(path))?.sink.close().map_err(at_path(path))?;
         report
     } else {
-        hybrid::solve_hybrid_observed(formula, config, None, Some(observer))
+        hybrid::solve_hybrid_observed_with_hint(formula, config, hint, None, Some(observer))
     };
     (stats.symmetry, stats.parity, stats.congruence) = (report.symmetry, report.parity, report.congruence);
     stats.search.add_search(report.cdcl);
@@ -1013,7 +1196,7 @@ fn preprocess_only(formula: &Formula, context: &Context<'_>, mut stats: Stats) -
 }
 
 fn run_cnf(
-    formula: &Formula, labels: &[Option<String>], file: Option<&Path>, context: &Context<'_>, extras: Extras<'_>,
+    formula: &Formula, labels: &[Option<String>], hint: &[i32], file: Option<&Path>, context: &Context<'_>, extras: Extras<'_>,
 ) -> Result<Solution, SolveError> {
     let options = context.options;
     let variables = last_variable(formula);
@@ -1021,10 +1204,26 @@ fn run_cnf(
     if options.preprocess_only {
         return preprocess_only(formula, context, stats);
     }
+    // Con hint y sin archivo de prueba solicitado, intenta una sonda acotada directa sin ruptura
+    // de simetrias: si el hint guia a un modelo valido (incluso en formulas simetricas), responde
+    // al instante; si falla o es UNSAT, cae a la busqueda completa/certificada sin comprometer nada.
+    if !hint.is_empty() && options.proof.is_none() && extras.filter.is_none() && extras.recube.is_none() {
+        let probe_start = Instant::now();
+        let (probe_model, probe_stats) = hybrid::cdcl::solve_cdcl_hint_probe(formula, hint, 64, Some(context.progress));
+        if let Some(model) = probe_model.filter(|m| verify_model(formula, m)) {
+            stats.passes = 1;
+            stats.search.add_search(probe_stats);
+            stats.search_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
+            let mut solution = context.finish(stats, Status::Sat, None);
+            solution.model = Some(model);
+            solution.model_checked = true;
+            return Ok(solution);
+        }
+    }
     let workspace = if context.certify { Some(Workspace::create()?) } else { None };
     let temporary = workspace.as_ref().filter(|_| options.proof.is_none()).map(|workspace| workspace.0.join("f.pbp"));
     let trace = options.proof.as_deref().or(temporary.as_deref());
-    let searched = search(formula, trace, context, extras.filter, extras.recube, &mut stats)?;
+    let searched = search(formula, trace, hint, context, extras.filter, extras.recube, &mut stats)?;
     if let Some(model) = searched.model {
         if !verify_model(formula, &model) {
             let halt = Halt::Rejected("el modelo no satisface la formula del fichero".into());
@@ -1659,10 +1858,83 @@ fn extract_pb_core_for_hard(
     }
 }
 
+fn build_pb_hint_candidates(
+    problem: &opb::Problem,
+    user_hint: &[i32],
+    soft: Option<&SoftContext>,
+) -> (Vec<i32>, Vec<Vec<bool>>) {
+    if user_hint.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let pb_vars = problem.variables as usize;
+    let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables) as usize;
+    let pb_hint = match soft {
+        Some(sc) => sc.extend_hint_literals(user_hint),
+        None => user_hint
+            .iter()
+            .copied()
+            .filter(|&lit| {
+                let v = lit.unsigned_abs() as usize;
+                v >= 1 && v <= pb_vars
+            })
+            .collect(),
+    };
+
+    let apply_and_complete = |mut cand: Vec<bool>| -> Vec<bool> {
+        for &lit in user_hint {
+            let v = lit.unsigned_abs() as usize;
+            if v >= 1 && v <= user_vars {
+                cand[v] = lit > 0;
+            }
+        }
+        if let Some(sc) = soft {
+            sc.complete_model_aux(&mut cand);
+        }
+        cand
+    };
+
+    let mut candidates: Vec<Vec<bool>> = Vec::with_capacity(3);
+    // 1. Relleno por defecto en falso (coincide exactamente con un hint completo y con `motor check`).
+    candidates.push(apply_and_complete(vec![false; pb_vars + 1]));
+
+    // 2. Para hints parciales con objetivo, completar variables no especificadas en polaridad favorable.
+    if let Some(obj) = &problem.objective {
+        let mut net = vec![0i128; user_vars + 1];
+        for &(c, lit) in obj {
+            let v = lit.unsigned_abs() as usize;
+            if v >= 1 && v <= user_vars && c != 0 {
+                let ci = i128::from(c);
+                net[v] = if lit > 0 { net[v].saturating_add(ci) } else { net[v].saturating_sub(ci) };
+            }
+        }
+        let mut fav = vec![false; pb_vars + 1];
+        for v in 1..=user_vars {
+            fav[v] = net[v] < 0;
+        }
+        let fav_cand = apply_and_complete(fav);
+        if !candidates.contains(&fav_cand) {
+            candidates.push(fav_cand);
+        }
+    }
+
+    // 3. Para hints parciales en problemas de cobertura (>=), probar relleno en verdadero.
+    let mut all_true = vec![false; pb_vars + 1];
+    for slot in all_true.iter_mut().skip(1).take(user_vars) {
+        *slot = true;
+    }
+    let true_cand = apply_and_complete(all_true);
+    if !candidates.contains(&true_cand) {
+        candidates.push(true_cand);
+    }
+
+    (pb_hint, candidates)
+}
+
 fn run_pb_cutting_planes(
     problem: &opb::Problem,
     labels: &[Option<String>],
     soft: Option<&SoftContext>,
+    hint: &[i32],
     file: Option<&Path>,
     context: &Context<'_>,
 ) -> Result<Solution, SolveError> {
@@ -1678,6 +1950,7 @@ fn run_pb_cutting_planes(
     let has_cost = objective || soft.is_some();
     // Cuando hay reglas blandas, VeriPB verifica la traduccion OPB estandar escrita en el workspace.
     let pb_file = if soft.is_some() { None } else { file };
+    let (pb_hint, hint_candidates) = build_pb_hint_candidates(problem, hint, soft);
     let mut improved_cb = |cost: i128| {
         if let Some(handler) = &options.on_event {
             handler(&Event::Improved { cost });
@@ -1691,12 +1964,14 @@ fn run_pb_cutting_planes(
             cap: context.cap,
         };
         let mut writer = OpbProofWriter::new(sink, problem.constraints.len());
-        let (outcome, cp_stats) = cutting_planes::solve_opb_with_seed(
+        let (outcome, cp_stats) = cutting_planes::solve_opb_with_hint(
             problem,
             Some(&mut writer),
             Some(&context.progress.stop),
             Some(&mut improved_cb),
             lns_seed,
+            &pb_hint,
+            &hint_candidates,
         );
         let (refuted, opt_cost) = match &outcome {
             CpOutcome::Unsat => (true, None),
@@ -1707,12 +1982,14 @@ fn run_pb_cutting_planes(
         meter.sink.close().map_err(at_path(trace_path))?;
         (outcome, cp_stats)
     } else {
-        cutting_planes::solve_opb_with_seed::<Vec<u8>>(
+        cutting_planes::solve_opb_with_hint::<Vec<u8>>(
             problem,
             None,
             Some(&context.progress.stop),
             Some(&mut improved_cb),
             lns_seed,
+            &pb_hint,
+            &hint_candidates,
         )
     };
     stats.passes = 1;
@@ -1838,6 +2115,7 @@ fn run_pb(
     problem: &opb::Problem,
     labels: &[Option<String>],
     soft: Option<&SoftContext>,
+    hint: &[i32],
     file: Option<&Path>,
     context: &Context<'_>,
 ) -> Result<Solution, SolveError> {
@@ -1845,7 +2123,7 @@ fn run_pb(
     // Sin `--cnf`, resolvemos y certificamos OPB directamente con Planos de Corte + `veripb --opb`
     // (sin bit-blasting y sin el traductor CNF en la base de confianza).
     if options.cnf.is_none() {
-        return run_pb_cutting_planes(problem, labels, soft, file, context);
+        return run_pb_cutting_planes(problem, labels, soft, hint, file, context);
     }
     let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables);
     let visible_constraints = soft.map_or(problem.constraints.len(), |sc| sc.hard_constraints + sc.rules.len());
@@ -1855,11 +2133,31 @@ fn run_pb(
     let compressed = options.proof.as_ref().is_some_and(|path| path.extension().is_some_and(|extension| extension == "zst"));
     let trace = workspace.0.join(if compressed { "f.pbp.zst" } else { "f.pbp" });
     let wants_trace = context.certify || options.proof.is_some();
+    let (pb_hint, hint_candidates) = build_pb_hint_candidates(problem, hint, soft);
     let mut bound: Option<i128> = None;
     let mut best: Option<BestPb> = None;
     let root_lb = cutting_planes::objective_lower_bound(problem);
     let objective = problem.objective.is_some();
     let has_cost = objective || soft.is_some();
+    if let Some(cost_terms) = &problem.objective {
+        let mut best_hint: Option<(Vec<bool>, i128)> = None;
+        for cand in &hint_candidates {
+            if cand.len() > problem.variables as usize && opb::satisfies(problem, cand) {
+                let pb_cost = opb::evaluate(cost_terms, cand);
+                if best_hint.as_ref().is_none_or(|&(_, prev)| pb_cost < prev) {
+                    best_hint = Some((cand.clone(), pb_cost));
+                }
+            }
+        }
+        if let Some((model, pb_cost)) = best_hint {
+            let built = build_best_pb(problem, &model, pb_cost, soft);
+            if let Some(handler) = &options.on_event {
+                handler(&Event::Improved { cost: built.cost });
+            }
+            bound = Some(pb_cost.min(built.cost) - 1);
+            best = Some(built);
+        }
+    }
     // Una solucion comprobada sigue siendo valida; lo que puede faltar es probar que es optima.
     let finish = |stats: Stats, best: Option<BestPb>, halt: Halt| {
         let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
@@ -1897,7 +2195,7 @@ fn run_pb(
         write_dimacs(&cnf, variables, &formula).map_err(at_path(&cnf))?;
         context.gauge.reset();
         context.progress.cubes_closed.store(0, Ordering::Relaxed);
-        let searched = search(&formula, wants_trace.then_some(trace.as_path()), context, None, None, &mut stats)?;
+        let searched = search(&formula, wants_trace.then_some(trace.as_path()), &pb_hint, context, None, None, &mut stats)?;
         let Some(literals) = searched.model else {
             if searched.stopped {
                 return Ok(finish(stats, best, context.halt()));

@@ -1180,3 +1180,123 @@ fn lns_a1_a2_large_dense_knapsack_and_set_cover_progress_and_telemetry() {
     let dual_gap = (sc_costs[1] - sc_lbs[1]) as f64 / (sc_lbs[1].max(1) as f64);
     assert!(dual_gap < 0.06, "A2: hueco primal-dual demasiado alto en cobertura ({:.2}%)", dual_gap * 100.0);
 }
+
+#[test]
+fn hint_primal_bound_is_never_worse_in_opb_and_wbo_even_under_short_timeout() {
+    use motor_core::solver::{self, Event, Options, Problem, Status};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // 1. MKP grande: construimos un hint factible de buen coste (obtenido tras 1 s de LNS)
+    //    y comprobamos con timeout muy corto que el PRIMER evento `Improved` y el coste final
+    //    nunca empeoran el coste del hint.
+    let mkp_text = generate_mkp_text(300, 12, 0x4849_4e54_0300);
+    let mkp_prob = Problem::opb(&mkp_text).unwrap();
+    let warm = solver::solve(
+        &mkp_prob,
+        &Options {
+            certify: false,
+            seed: Some(13),
+            timeout: Some(Duration::from_millis(600)),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut hint_model = warm.model.expect("esperado modelo factible para hint");
+    let hint_cost = warm.cost.expect("esperado coste de hint");
+    // Incluir un literal fuera de rango que debe ignorarse de forma segura.
+    hint_model.push(9999);
+
+    let seen_costs: Arc<Mutex<Vec<i128>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen_costs);
+    let with_hint = solver::solve(
+        &mkp_prob,
+        &Options {
+            certify: false,
+            seed: Some(99),
+            timeout: Some(Duration::from_millis(120)),
+            hint: Some(hint_model),
+            on_event: Some(Arc::new(move |ev: &Event| {
+                if let Event::Improved { cost } = ev {
+                    sink.lock().unwrap().push(*cost);
+                }
+            })),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(with_hint.status, Status::Sat | Status::Optimum));
+    assert!(with_hint.model_checked);
+    let first_cost = *seen_costs.lock().unwrap().first().expect("esperado al menos un evento Improved");
+    assert!(
+        first_cost <= hint_cost,
+        "el primer incumbente ({first_cost}) nunca puede empeorar el hint factible ({hint_cost})"
+    );
+    let final_cost = with_hint.cost.expect("esperado coste final");
+    assert!(
+        final_cost <= hint_cost,
+        "el coste final ({final_cost}) no puede empeorar el hint factible ({hint_cost})"
+    );
+
+    // 2. WBO con reglas blandas y hint factible suboptimo (coste 13 -> mejora hasta optimo 10).
+    let wbo_text = concat!(
+        "min: +2 x1 +1 x2 ;\n",
+        "soft: 6 ;\n",
+        "[5] +1 ~x1 >= 1 ;\n",
+        "+1 x1 +1 x2 >= 1 ;\n",
+        "+1 x3 = 1 ;\n",
+        "* @label pref_barata\n",
+        "[3] +1 ~x2 >= 1 ;\n",
+        "* @label pref_default\n",
+        "[] +1 x1 +1 x2 >= 2 ;\n",
+    );
+    let wbo_prob = Problem::wbo(wbo_text).unwrap();
+    let wbo_events: Arc<Mutex<Vec<i128>>> = Arc::new(Mutex::new(Vec::new()));
+    let wbo_sink = Arc::clone(&wbo_events);
+    // Hint factible (x1=1, x2=0, x3=1): coste = 2 + 5 + 6 = 13 (optimo real = 10 en (0,1,1)).
+    let wbo_sol = solver::solve(
+        &wbo_prob,
+        &Options {
+            certify: false,
+            hint: Some(vec![1, -2, 3, -777]),
+            on_event: Some(Arc::new(move |ev: &Event| {
+                if let Event::Improved { cost } = ev {
+                    wbo_sink.lock().unwrap().push(*cost);
+                }
+            })),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(wbo_sol.status, Status::Optimum);
+    assert_eq!(wbo_sol.cost, Some(10));
+    assert_eq!(wbo_sol.model, Some(vec![-1, 2, 3]));
+    let wbo_first = *wbo_events.lock().unwrap().first().expect("esperado evento Improved en WBO");
+    assert!(wbo_first <= 13, "primer incumbente WBO ({wbo_first}) > coste del hint (13)");
+
+    // 3. OPB de factibilidad con multiples soluciones: hint parcial orienta y hint infactible no bloquea.
+    let feas_opb = Problem::opb("+1 x1 +1 x2 = 1 ;\n+1 x3 +1 x4 = 1 ;\n").unwrap();
+    let sol_a = solver::solve(
+        &feas_opb,
+        &Options { certify: false, hint: Some(vec![-1, 3]), ..Options::default() },
+    )
+    .unwrap();
+    assert_eq!(sol_a.status, Status::Sat);
+    assert_eq!(sol_a.model, Some(vec![-1, 2, 3, -4]));
+
+    let sol_b = solver::solve(
+        &feas_opb,
+        &Options { certify: false, hint: Some(vec![1, -3]), ..Options::default() },
+    )
+    .unwrap();
+    assert_eq!(sol_b.status, Status::Sat);
+    assert_eq!(sol_b.model, Some(vec![1, -2, -3, 4]));
+
+    let sol_infeas = solver::solve(
+        &feas_opb,
+        &Options { certify: false, hint: Some(vec![-1, -2, -3, -4]), ..Options::default() },
+    )
+    .unwrap();
+    assert_eq!(sol_infeas.status, Status::Sat);
+    assert!(sol_infeas.model_checked);
+}

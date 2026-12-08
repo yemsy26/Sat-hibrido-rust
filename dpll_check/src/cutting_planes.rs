@@ -1765,11 +1765,13 @@ fn find_initial_incumbent(
     problem: &Problem,
     solver: &CpSolver,
     obj_terms: &[(i64, i32)],
+    hint_seed: Option<&[bool]>,
+    hint_incumbent: Option<(Vec<bool>, i128)>,
     stop: Option<&AtomicBool>,
 ) -> Option<(Vec<bool>, i128)> {
     let vars = solver.vars;
     if vars == 0 || solver.constraints.is_empty() || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-        return None;
+        return hint_incumbent;
     }
 
     // Respetar asignaciones ya fijadas en nivel 0.
@@ -1855,7 +1857,7 @@ fn find_initial_incumbent(
     let ratio_order: Vec<usize> = ratio_scores.iter().map(|&(_, _, v)| v).collect();
     let raw_ratio_order: Vec<usize> = raw_ratio_scores.iter().map(|&(_, _, v)| v).collect();
 
-    let mut best: Option<(Vec<bool>, i128)> = None;
+    let mut best: Option<(Vec<bool>, i128)> = hint_incumbent;
     let mut steps = 0usize;
 
     let mut consider = |st: &mut PrimalState<'_>, refine: bool| {
@@ -1907,6 +1909,19 @@ fn find_initial_incumbent(
         state.reset(&favorable);
         if state.violated == 0 || state.greedy_cover_chvatal(None, None, stop) || state.repair(stop) {
             consider(&mut state, true);
+        }
+    }
+
+    // Candidato 5: punto de partida desde el hint (reparación si era infactible + búsqueda local).
+    if let Some(seed) = hint_seed.filter(|s| s.len() > vars) {
+        if !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            let hint_start: Vec<bool> = (0..vars)
+                .map(|v| fixed[v].unwrap_or(seed[v + 1]))
+                .collect();
+            state.reset(&hint_start);
+            if state.violated == 0 || state.repair(stop) {
+                consider(&mut state, true);
+            }
         }
     }
 
@@ -5953,10 +5968,25 @@ pub fn solve_opb<W: Write>(
 /// Variante determinista de [`solve_opb`] con semilla explícita para la búsqueda por vecindarios grandes (LNS).
 pub fn solve_opb_with_seed<W: Write>(
     problem: &Problem,
+    proof: Option<&mut OpbProofWriter<W>>,
+    stop: Option<&AtomicBool>,
+    on_improved: Option<&mut dyn FnMut(i128)>,
+    seed: u64,
+) -> (CpOutcome, CpStats) {
+    solve_opb_with_hint(problem, proof, stop, on_improved, seed, &[], &[])
+}
+
+/// Variante de [`solve_opb_with_seed`] que acepta literales orientativos (`hint_lits`) para
+/// inicializar fases/prioridades y candidatos completos (`hint_candidates`) para evaluar un
+/// incumbente inicial factible sin comprometer nunca la corrección ni la prueba VeriPB.
+pub fn solve_opb_with_hint<W: Write>(
+    problem: &Problem,
     mut proof: Option<&mut OpbProofWriter<W>>,
     stop: Option<&AtomicBool>,
     mut on_improved: Option<&mut dyn FnMut(i128)>,
     seed: u64,
+    hint_lits: &[i32],
+    hint_candidates: &[Vec<bool>],
 ) -> (CpOutcome, CpStats) {
     let solve_start = Instant::now();
     let vars = problem.variables as usize;
@@ -5970,6 +6000,17 @@ pub fn solve_opb_with_seed<W: Write>(
                 let want_true = (coeff < 0) == (lit > 0);
                 solver.phases[v] = u8::from(!want_true);
             }
+        }
+    }
+    // Superponer las fases orientativas del hint y priorizar ligeramente esas variables al decidir.
+    for &lit in hint_lits {
+        if lit == 0 || lit == i32::MIN {
+            continue;
+        }
+        let v = lit.unsigned_abs() as usize - 1;
+        if v < vars {
+            solver.phases[v] = u8::from(lit < 0);
+            solver.scores[v] += 1.0;
         }
     }
     // Cargar restricciones originales (ID VeriPB = i + 1).
@@ -6004,6 +6045,14 @@ pub fn solve_opb_with_seed<W: Write>(
     let orig_count = solver.constraints.len();
 
     let Some(obj_terms) = &problem.objective else {
+        for cand in hint_candidates {
+            if cand.len() > vars && opb::satisfies(problem, cand) {
+                if let Some(log) = proof.as_deref() {
+                    solver.stats.proof_lines = log.lines();
+                }
+                return (CpOutcome::Sat(cand[..=vars].to_vec()), solver.stats);
+            }
+        }
         let outcome = match solver.search(proof.as_deref_mut(), stop, None) {
             SearchResult::Sat => CpOutcome::Sat(solver.extract_model()),
             SearchResult::Unsat => CpOutcome::Unsat,
@@ -6035,8 +6084,21 @@ pub fn solve_opb_with_seed<W: Write>(
         return (CpOutcome::Unsat, solver.stats);
     }
 
-    // Heurística inicial (voraz + Chvátal + búsqueda local acotada) antes de añadir cortes de objetivo.
-    let initial_incumbent = find_initial_incumbent(problem, &solver, obj_terms, stop);
+    // Evaluar candidatos factibles del hint antes de cualquier heurística: si el hint es factible,
+    // el primer incumbente del solver nunca puede tener peor coste que el del hint.
+    let mut hint_incumbent: Option<(Vec<bool>, i128)> = None;
+    for cand in hint_candidates {
+        if cand.len() > vars && opb::satisfies(problem, cand) {
+            let cost = opb::evaluate(obj_terms, cand);
+            if hint_incumbent.as_ref().is_none_or(|&(_, prev)| cost < prev) {
+                hint_incumbent = Some((cand[..=vars].to_vec(), cost));
+            }
+        }
+    }
+    let hint_seed = hint_candidates.first().map(Vec::as_slice);
+
+    // Heurística inicial (voraz + Chvátal + hint + búsqueda local acotada) antes de añadir cortes de objetivo.
+    let initial_incumbent = find_initial_incumbent(problem, &solver, obj_terms, hint_seed, hint_incumbent, stop);
     let incumbent_ub = initial_incumbent.as_ref().map(|&(_, c)| c);
 
     // Cota inferior dual válida y certificado entero exacto sobre restricciones originales + nivel 0.

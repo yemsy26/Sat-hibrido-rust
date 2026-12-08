@@ -1210,3 +1210,142 @@ fn wbo_and_wcnf_optimum_and_unsat_are_certified_by_veripb() {
     assert!(unsat_line.contains("\"core_labels\":[\"dura_1\",\"dura_2\"]"), "{unsat_line}");
     assert!(unsat_line.contains("\"core_minimal\":true"), "{unsat_line}");
 }
+
+#[test]
+fn cli_hint_guides_cnf_opb_wbo_and_handles_infeasible_and_bad_hints() {
+    let scratch = Scratch::new("b4_hint");
+
+    // 1. CNF simetrica con multiples soluciones: hint parcial (DIMACS y PB) orienta sin bloquear.
+    let cnf_path = scratch.file(
+        "sym.cnf",
+        "p cnf 4 4\n1 2 0\n-1 -2 0\n3 4 0\n-3 -4 0\n",
+    );
+    let hint_dimacs = scratch.file(
+        "h1.modelo",
+        "c comentario\ns SATISFIABLE\no 42\nv -1 3 999 0\n",
+    );
+    let out1 = motor(&["solve", &cnf_path, "--no-verify", "--hint", &hint_dimacs, "--json"]);
+    let (line1, err1) = text(&out1);
+    assert_eq!(out1.status.code(), Some(10), "{line1}\n{err1}");
+    assert!(line1.contains("\"model\":[-1,2,3,-4]"), "{line1}");
+
+    let hint_pb = scratch.file("h2.modelo", "* pb style\nv +x1 ~x3 x500\n");
+    let out2 = motor(&["solve", &cnf_path, "--no-verify", "--hint", &hint_pb, "--json"]);
+    let (line2, err2) = text(&out2);
+    assert_eq!(out2.status.code(), Some(10), "{line2}\n{err2}");
+    assert!(line2.contains("\"model\":[1,-2,-3,4]"), "{line2}");
+
+    // Hint infactible en CNF satisfacible -> no bloquea soluciones validas.
+    let hint_bad_cnf = scratch.file("h_infeas.modelo", "v 1 2 3 4 0\n");
+    let out3 = motor(&["solve", &cnf_path, "--no-verify", "--hint", &hint_bad_cnf, "--json"]);
+    let (line3, err3) = text(&out3);
+    assert_eq!(out3.status.code(), Some(10), "{line3}\n{err3}");
+    assert!(line3.contains("\"model_checked\":true"), "{line3}");
+
+    // 2. WBO con `--hint` factible suboptimo -> resuelve al optimo exacto manteniendo soft_violated.
+    let wbo_path = scratch.file(
+        "opt.wbo",
+        concat!(
+            "min: +2 x1 +1 x2 ;\n",
+            "soft: 6 ;\n",
+            "[5] +1 ~x1 >= 1 ;\n",
+            "+1 x1 +1 x2 >= 1 ;\n",
+            "+1 x3 = 1 ;\n",
+            "* @label pref_barata\n",
+            "[3] +1 ~x2 >= 1 ;\n",
+            "* @label pref_default\n",
+            "[] +1 x1 +1 x2 >= 2 ;\n",
+        ),
+    );
+    let wbo_hint = scratch.file("wbo_hint.modelo", "v x1 -x2 x3 +x999\n");
+    let out_wbo = motor(&["solve", &wbo_path, "--no-verify", "--hint", &wbo_hint, "--json"]);
+    let (wbo_line, wbo_err) = text(&out_wbo);
+    assert_eq!(out_wbo.status.code(), Some(30), "{wbo_line}\n{wbo_err}");
+    assert!(wbo_line.contains("\"cost\":10"), "{wbo_line}");
+    assert!(wbo_line.contains("\"model\":[-1,2,3]"), "{wbo_line}");
+    assert!(
+        wbo_line.contains("\"soft_violated\":[{\"index\":2,\"weight\":3,\"label\":\"pref_barata\"},{\"index\":3,\"weight\":6,\"label\":\"pref_default\"}]"),
+        "{wbo_line}"
+    );
+
+    // 3. Hint inexistente, malformado o contradictorio -> error de entrada limpio (rc = 1, JSON ERROR).
+    let missing_hint = scratch.path("no_existe.modelo");
+    let malformed_hint = scratch.file("malo.modelo", "v x1 basura 0\n");
+    let contra_hint = scratch.file("contra.modelo", "v x2 ~x2\n");
+    for bad in [&missing_hint, &malformed_hint, &contra_hint] {
+        let out = motor(&["solve", &cnf_path, "--no-verify", "--hint", bad, "--json"]);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{bad}: {stdout}\n{stderr}");
+        assert!(stdout.contains("\"status\":\"ERROR\""), "{bad}: {stdout}");
+    }
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn cli_hint_on_unsat_and_opb_wbo_wcnf_remains_certified_by_veripb() {
+    let scratch = Scratch::new("b4_veripb");
+
+    // 1. CNF UNSAT con hint infactible -> sigue devolviendo rc=20 y prueba VeriPB valida.
+    let cnf_unsat = scratch.file("unsat.cnf", UNSAT);
+    let cnf_hint = scratch.file("unsat_h.modelo", "v 1 -2 0\n");
+    let out_cnf = motor(&["solve", &cnf_unsat, "--hint", &cnf_hint, "--json"]);
+    let (cnf_line, cnf_err) = text(&out_cnf);
+    assert_eq!(out_cnf.status.code(), Some(20), "{cnf_line}\n{cnf_err}");
+    assert!(cnf_line.contains("\"proof_checked\":true"), "{cnf_line}");
+
+    // 2. OPB UNSAT con hint infactible -> rc=20 y prueba VeriPB valida.
+    let opb_unsat = scratch.file(
+        "unsat.opb",
+        "+1 x1 +1 x2 <= 1 ;\n+1 x1 +1 x2 >= 2 ;\n",
+    );
+    let opb_hint_bad = scratch.file("opb_bad_h.modelo", "v x1 x2\n");
+    let out_opb_unsat = motor(&["solve", &opb_unsat, "--hint", &opb_hint_bad, "--json"]);
+    let (opb_u_line, opb_u_err) = text(&out_opb_unsat);
+    assert_eq!(out_opb_unsat.status.code(), Some(20), "{opb_u_line}\n{opb_u_err}");
+    assert!(opb_u_line.contains("\"proof_checked\":true"), "{opb_u_line}");
+
+    // 3. OPB optimo con hint factible ya optimo y con hint factible suboptimo -> ambos `soli` pasan VeriPB.
+    let opb_opt = scratch.file(
+        "opt.opb",
+        "min: +5 x1 +2 x2 +3 x3 ;\n+1 x1 +1 x2 >= 1 ;\n+1 x2 +1 x3 >= 1 ;\n",
+    );
+    for (name, content) in [("subopt.modelo", "v x1 -x2 x3\n"), ("exact.modelo", "v -x1 x2 -x3\n")] {
+        let hp = scratch.file(name, content);
+        let out = motor(&["solve", &opb_opt, "--hint", &hp, "--json"]);
+        let (line, err) = text(&out);
+        assert_eq!(out.status.code(), Some(30), "{name}: {line}\n{err}");
+        assert!(line.contains("\"proof_checked\":true"), "{name}: {line}");
+        assert!(line.contains("\"cost\":2"), "{name}: {line}");
+    }
+
+    // 4. WBO y WCNF con hint factible -> `soli` certificado por VeriPB (`proof_checked: true`).
+    let wbo_opt = scratch.file(
+        "opt.wbo",
+        concat!(
+            "min: +2 x1 +1 x2 ;\n",
+            "soft: 6 ;\n",
+            "[5] +1 ~x1 >= 1 ;\n",
+            "+1 x1 +1 x2 >= 1 ;\n",
+            "+1 x3 = 1 ;\n",
+            "[3] +1 ~x2 >= 1 ;\n",
+            "[] +1 x1 +1 x2 >= 2 ;\n",
+        ),
+    );
+    let wbo_h = scratch.file("wbo_h.modelo", "v -x1 x2 x3\n");
+    let out_wbo = motor(&["solve", &wbo_opt, "--hint", &wbo_h, "--json"]);
+    let (wbo_line, wbo_err) = text(&out_wbo);
+    assert_eq!(out_wbo.status.code(), Some(30), "{wbo_line}\n{wbo_err}");
+    assert!(wbo_line.contains("\"proof_checked\":true"), "{wbo_line}");
+    assert!(wbo_line.contains("\"cost\":10"), "{wbo_line}");
+
+    let wcnf_opt = scratch.file(
+        "opt.wcnf",
+        "h 1 2 0\nh -1 -2 0\n4 -1 0\n9 -2 0\n2 3 0\n5 -3 0\n",
+    );
+    let wcnf_h = scratch.file("wcnf_h.modelo", "v -1 2 3 0\n");
+    let out_wcnf = motor(&["solve", &wcnf_opt, "--hint", &wcnf_h, "--json"]);
+    let (wcnf_line, wcnf_err) = text(&out_wcnf);
+    assert_eq!(out_wcnf.status.code(), Some(30), "{wcnf_line}\n{wcnf_err}");
+    assert!(wcnf_line.contains("\"proof_checked\":true"), "{wcnf_line}");
+    assert!(wcnf_line.contains("\"cost\":6"), "{wcnf_line}");
+}

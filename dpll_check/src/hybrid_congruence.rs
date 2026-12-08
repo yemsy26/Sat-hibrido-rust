@@ -796,4 +796,31 @@ impl Congruence {
             if value { id as i32 } else { -(id as i32) }
         }).collect()
     }
+    /// Remapea literales orientativos (`hint`) a los representantes de `self` tras la sustitucion.
+    pub fn map_hint(&self, hint: &[i32]) -> Vec<i32> {
+        if self.is_identity() || hint.is_empty() {
+            return hint.to_vec();
+        }
+        let mut seen = std::collections::HashSet::with_capacity(hint.len());
+        let mut mapped = Vec::with_capacity(hint.len());
+        for &lit in hint {
+            if lit == 0 || lit == i32::MIN {
+                continue;
+            }
+            let id = lit.unsigned_abs() as usize;
+            let target = if id < self.image.len() {
+                match self.image[id] {
+                    0 => lit,
+                    IMAGE_TRUE | IMAGE_FALSE => continue,
+                    image => if lit > 0 { image } else { -image },
+                }
+            } else {
+                lit
+            };
+            if seen.insert(target.unsigned_abs()) {
+                mapped.push(target);
+            }
+        }
+        mapped
+    }
 }

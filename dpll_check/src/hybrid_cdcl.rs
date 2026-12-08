@@ -2141,8 +2141,44 @@ fn external(variables: &[u32], clause: &[u32], line: &mut Vec<i32>) {
         if literal & 1 == 0 { id } else { -id }
     }));
 }
+fn apply_hint(
+    state: &mut State,
+    variables: &[u32],
+    hint: &[i32],
+    feedback: Option<ReignitionConfig>,
+) -> bool {
+    if hint.is_empty() {
+        return false;
+    }
+    let max_score = state.scores.iter().copied().fold(0.0_f64, f64::max);
+    let mut applied = false;
+    // Recorrer en orden inverso para que la primera variable del hint quede al frente de VMTF.
+    for &lit in hint.iter().rev() {
+        if lit == 0 || lit == i32::MIN {
+            continue;
+        }
+        if let Ok(idx) = variables.binary_search(&lit.unsigned_abs()) {
+            let phase = u8::from(lit < 0);
+            state.phases[idx] = phase;
+            state.target[idx] = phase;
+            state.best[idx] = phase;
+            state.scores[idx] += max_score + 1.0;
+            state.queue.bump(idx as u32);
+            applied = true;
+        }
+    }
+    if applied {
+        state.queue.search = state.queue.last;
+        // Evitar que la ignicion inicial aleatoria sobrescriba las fases del hint antes de explorar.
+        state.ignited = true;
+        if let Some(cfg) = feedback {
+            state.next_reignition = cfg.interval as u64;
+        }
+    }
+    applied
+}
 pub fn solve_cdcl(formula: &[Vec<i32>]) -> (Option<Vec<i32>>, SolveStats) {
-    let (model, stats, _) = solve_cdcl_inner(formula, None, None, None, None);
+    let (model, stats, _) = solve_cdcl_inner(formula, None, None, &[], None, None);
     (model, stats)
 }
 // Igual que `solve_cdcl_with_reignition`, registrando cada cláusula aprendida o borrada.
@@ -2152,14 +2188,14 @@ pub fn solve_cdcl_with_proof(
     config: ReignitionConfig,
     proof: &mut dyn ProofLog,
 ) -> (Option<Vec<i32>>, SolveStats) {
-    let (model, stats, _) = solve_cdcl_inner(formula, Some(formula), Some(config), Some(proof), None);
+    let (model, stats, _) = solve_cdcl_inner(formula, Some(formula), Some(config), &[], Some(proof), None);
     (model, stats)
 }
 pub fn solve_cdcl_with_reignition(
     formula: &[Vec<i32>],
     config: ReignitionConfig,
 ) -> (Option<Vec<i32>>, SolveStats) {
-    let (model, stats, _) = solve_cdcl_inner(formula, Some(formula), Some(config), None, None);
+    let (model, stats, _) = solve_cdcl_inner(formula, Some(formula), Some(config), &[], None, None);
     (model, stats)
 }
 // La búsqueda en serie con un observador que lee sus contadores y puede pararla. El tercer
@@ -2170,21 +2206,56 @@ pub fn solve_cdcl_observed(
     proof: Option<&mut (dyn ProofLog + '_)>,
     progress: Option<&SwarmProgress>,
 ) -> (Option<Vec<i32>>, SolveStats, bool) {
-    solve_cdcl_inner(formula, Some(formula), Some(config), proof, progress)
+    solve_cdcl_inner(formula, Some(formula), Some(config), &[], proof, progress)
 }
-pub(crate) fn solve_cdcl_observed_with_domain(
+pub(crate) fn solve_cdcl_observed_with_domain_and_hint(
     formula: &[Vec<i32>],
     domain_formula: Option<&[Vec<i32>]>,
     config: ReignitionConfig,
+    hint: &[i32],
     proof: Option<&mut (dyn ProofLog + '_)>,
     progress: Option<&SwarmProgress>,
 ) -> (Option<Vec<i32>>, SolveStats, bool) {
-    solve_cdcl_inner(formula, domain_formula, Some(config), proof, progress)
+    solve_cdcl_inner(formula, domain_formula, Some(config), hint, proof, progress)
+}
+/// Sonda CDCL acotada directamente sobre `formula` orientada por `hint` (sin simetria ni traza):
+/// si encuentra un modelo SAT rapido respetando el hint, lo devuelve; si no, retorna `None`
+/// para continuar con la busqueda completa/certificada sin comprometer correccion ni VeriPB.
+pub(crate) fn solve_cdcl_hint_probe(
+    formula: &[Vec<i32>],
+    hint: &[i32],
+    max_conflicts: usize,
+    progress: Option<&SwarmProgress>,
+) -> (Option<Vec<i32>>, SolveStats) {
+    if hint.is_empty() || max_conflicts == 0 {
+        return (None, SolveStats::default());
+    }
+    let Some((mut state, variables)) = prepare_formula(formula, None) else {
+        return (None, SolveStats::default());
+    };
+    if state.root_unsat {
+        return (None, state.stats);
+    }
+    apply_hint(&mut state, &variables, hint, None);
+    let control = SearchControl {
+        cube: &[],
+        cancel: progress.map(|observer| &observer.stop),
+        sharing: None,
+        proof: None,
+        progress: None,
+        hard_trail: None,
+    };
+    let (outcome, stats) = run_state_budget::<true>(&mut state, &variables, None, control, max_conflicts);
+    match outcome {
+        SearchOutcome::Sat(model) => (Some(model), stats),
+        SearchOutcome::Unsat | SearchOutcome::Cancelled | SearchOutcome::Yielded => (None, stats),
+    }
 }
 fn solve_cdcl_inner<'a>(
     formula: &[Vec<i32>],
     domain_formula: Option<&[Vec<i32>]>,
     config: Option<ReignitionConfig>,
+    hint: &[i32],
     proof: Option<&'a mut (dyn ProofLog + '_)>,
     progress: Option<&'a SwarmProgress>,
 ) -> (Option<Vec<i32>>, SolveStats, bool) {
@@ -2203,6 +2274,7 @@ fn solve_cdcl_inner<'a>(
     };
     if !state.root_unsat {
         state.domain_walker = domain_walker;
+        apply_hint(&mut state, &variables, hint, feedback);
     }
     let control = SearchControl {
         cube: &[], cancel: progress.map(|observer| &observer.stop), sharing: None,
@@ -2865,7 +2937,12 @@ pub fn solve_swarm_with_progress(
 pub fn solve_swarm_with_filter(
     formula: &[Vec<i32>], config: SwarmConfig, progress: Option<&SwarmProgress>, filter: Option<CubeFilter<'_>>,
 ) -> (Option<Vec<i32>>, SwarmStats) {
-    solve_swarm_inner(formula, config, progress, filter, None)
+    solve_swarm_inner(formula, config, &[], progress, filter, None)
+}
+pub(crate) fn solve_swarm_with_filter_hint(
+    formula: &[Vec<i32>], config: SwarmConfig, hint: &[i32], progress: Option<&SwarmProgress>, filter: Option<CubeFilter<'_>>,
+) -> (Option<Vec<i32>>, SwarmStats) {
+    solve_swarm_inner(formula, config, hint, progress, filter, None)
 }
 // El mismo enjambre, dejando en `proof` una sola traza con lo que aprende cada worker. Si la
 // fórmula es UNSAT termina en la cláusula vacía; un modelo no necesita traza.
@@ -2873,10 +2950,16 @@ pub fn solve_swarm_with_proof(
     formula: &[Vec<i32>], config: SwarmConfig, progress: Option<&SwarmProgress>, filter: Option<CubeFilter<'_>>,
     proof: &mut (dyn ProofLog + Send),
 ) -> (Option<Vec<i32>>, SwarmStats) {
-    solve_swarm_inner(formula, config, progress, filter, Some(proof))
+    solve_swarm_inner(formula, config, &[], progress, filter, Some(proof))
+}
+pub(crate) fn solve_swarm_with_proof_hint(
+    formula: &[Vec<i32>], config: SwarmConfig, hint: &[i32], progress: Option<&SwarmProgress>, filter: Option<CubeFilter<'_>>,
+    proof: &mut (dyn ProofLog + Send),
+) -> (Option<Vec<i32>>, SwarmStats) {
+    solve_swarm_inner(formula, config, hint, progress, filter, Some(proof))
 }
 fn solve_swarm_inner(
-    formula: &[Vec<i32>], config: SwarmConfig, progress: Option<&SwarmProgress>, filter: Option<CubeFilter<'_>>,
+    formula: &[Vec<i32>], config: SwarmConfig, hint: &[i32], progress: Option<&SwarmProgress>, filter: Option<CubeFilter<'_>>,
     mut proof: Option<&mut (dyn ProofLog + Send)>,
 ) -> (Option<Vec<i32>>, SwarmStats) {
     let mut stats = SwarmStats::default();
@@ -2904,11 +2987,14 @@ fn solve_swarm_inner(
         stats.total = base.stats;
         return (Some(extract_model(&base, &variables)), stats);
     }
-    if let Some(configuration) = feedback {
-        // Ignición única antes de cubicar: las fases del oráculo ordenan los cubos.
-        if base.reignite(&variables, configuration, progress.map(|observer| &observer.stop)) {
-            stats.total = base.stats;
-            return (Some(base.oracle_model(&variables)), stats);
+    let hinted = apply_hint(&mut base, &variables, hint, feedback);
+    if !hinted {
+        if let Some(configuration) = feedback {
+            // Ignición única antes de cubicar: las fases del oráculo ordenan los cubos.
+            if base.reignite(&variables, configuration, progress.map(|observer| &observer.stop)) {
+                stats.total = base.stats;
+                return (Some(base.oracle_model(&variables)), stats);
+            }
         }
     }
     stats.total = base.stats;
@@ -3342,10 +3428,20 @@ pub fn solve_swarm_with_recubing(
     config: SwarmConfig,
     recube: RecubeConfig,
     progress: Option<&SwarmProgress>,
+    filter: Option<CubeFilter<'_>>,
+) -> (Option<Vec<i32>>, SwarmStats) {
+    solve_swarm_with_recubing_hint(formula, config, recube, &[], progress, filter)
+}
+pub(crate) fn solve_swarm_with_recubing_hint(
+    formula: &[Vec<i32>],
+    config: SwarmConfig,
+    recube: RecubeConfig,
+    hint: &[i32],
+    progress: Option<&SwarmProgress>,
     mut filter: Option<CubeFilter<'_>>,
 ) -> (Option<Vec<i32>>, SwarmStats) {
     if recube.max_conflicts_per_cube == 0 {
-        return solve_swarm_with_filter(formula, config, progress, filter);
+        return solve_swarm_with_filter_hint(formula, config, hint, progress, filter);
     }
     let mut stats = SwarmStats::default();
     let feedback = active(Some(config.reignition));
@@ -3370,10 +3466,13 @@ pub fn solve_swarm_with_recubing(
         stats.total = base.stats;
         return (Some(extract_model(&base, &variables)), stats);
     }
-    if let Some(configuration) = feedback {
-        if base.reignite(&variables, configuration, progress.map(|observer| &observer.stop)) {
-            stats.total = base.stats;
-            return (Some(base.oracle_model(&variables)), stats);
+    let hinted = apply_hint(&mut base, &variables, hint, feedback);
+    if !hinted {
+        if let Some(configuration) = feedback {
+            if base.reignite(&variables, configuration, progress.map(|observer| &observer.stop)) {
+                stats.total = base.stats;
+                return (Some(base.oracle_model(&variables)), stats);
+            }
         }
     }
     stats.total = base.stats;

@@ -73,7 +73,7 @@ const VERSION: &str = concat!("motor ", env!("CARGO_PKG_VERSION"));
 const CHECK_MAX_VIOLATED: usize = 100;
 const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
 const HELP: &str = "motor - Solver SAT/PB/MaxSAT con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
-const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb/.wbo/.wcnf, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
+const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --hint F              Asignacion orientativa parcial o completa (DIMACS o PB)\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb/.wbo/.wcnf, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
 const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones duras de <problema> y evalua su coste objetivo\n(incluyendo penalizaciones de reglas blandas en WBO y WCNF).\nAsocia etiquetas previas `c @label <nombre>` (.cnf/.wcnf) o `* @label <nombre>` (.opb/.wbo).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n[,\"soft_violated\":[...]]}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones duras (ok: true)\n  1   Modelo legible que incumple al menos una restriccion dura (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
 const GEN_HELP: &str = "Uso:\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]";
 const TRACE_HELP: &str = "Uso: motor trace <formula.cnf> [--route compress|discard|check] [--out F] [--zstd N] [--threads T] [--ring-mib M]";
@@ -106,6 +106,7 @@ struct Options {
     json: bool,
     cnf: Option<String>,
     core: bool,
+    hint: Option<String>,
 }
 
 fn parse_options(arguments: &[String]) -> Result<Options, String> {
@@ -116,7 +117,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
         interval: defaults.reignition_interval, seed: None, verify: true, proof: None, cap: u64::MAX, model: None,
         deep_trail: None, hard_cube: None,
         preprocess_only: false, timeout: None, heartbeat: None, csv: None, use_gpu: false, recube: None,
-        json: false, cnf: None, core: false,
+        json: false, cnf: None, core: false, hint: None,
     };
     let mut index = 0;
     let mut recube_split = None;
@@ -171,6 +172,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             "--json" => options.json = true,
             "--cnf" => options.cnf = Some(value(flag)?),
             "--core" => options.core = true,
+            "--hint" => options.hint = Some(value(flag)?),
             _ if flag.starts_with("--") => return Err(format!("Opcion desconocida: {flag}")),
             _ if options.input.is_empty() => options.input = flag.to_owned(),
             _ => return Err(format!("Sobra el argumento {flag}")),
@@ -441,6 +443,10 @@ fn run(options: Options) -> Result<i32, String> {
     if options.verify {
         verifier::ensure_available()?;
     }
+    let hint = match &options.hint {
+        Some(path) => Some(solver::parse_hint_file(path).map_err(failed)?),
+        None => None,
+    };
     let mut problem = Problem::from_file(&options.input).map_err(failed)?;
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut variables = problem.variables();
@@ -511,7 +517,7 @@ fn run(options: Options) -> Result<i32, String> {
         timeout: options.timeout.map(|limit| Duration::from_secs(limit).saturating_sub(started.elapsed())),
         stop: None, on_event: Some(progress_printer(&options, Arc::clone(&progress))),
         progress_interval: options.heartbeat.map(Duration::from_secs), preprocess_only: options.preprocess_only,
-        core: options.core, core_timeout: None,
+        core: options.core, core_timeout: None, hint,
     };
     let solution = {
         let mut filter = match (conqueror.as_mut(), formula) {
@@ -694,86 +700,22 @@ impl CheckReport {
     }
 }
 
-fn parse_model_literal(token: &str) -> Option<(u32, bool)> {
-    // Formato PB: x1, +x1, -x1, ~x1.
-    if let Some((val, rest)) = token
-        .strip_prefix("-x")
-        .or_else(|| token.strip_prefix("~x"))
-        .map(|r| (false, r))
-        .or_else(|| token.strip_prefix("+x").or_else(|| token.strip_prefix('x')).map(|r| (true, r)))
-    {
-        let id: u32 = rest.parse().ok()?;
-        return (id > 0).then_some((id, val));
-    }
-    // Formato DIMACS: 1, +1, -1 (0 se maneja aparte como terminador).
-    let lit: i32 = token.parse().ok()?;
-    if lit == 0 || lit == i32::MIN {
-        return None;
-    }
-    Some((lit.unsigned_abs(), lit > 0))
-}
-
 fn parse_model_text(text: &str, problem_vars: u32) -> Result<Vec<bool>, String> {
-    let mut assignments: Vec<Option<bool>> = vec![None; problem_vars as usize + 1];
-    let mut saw_v_line = false;
-    let mut count = 0usize;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Ignorar comentarios y cabeceras estandar de salida SAT/PB (`c`, `*`, `s `, `o `).
-        if line.starts_with('*')
-            || line == "c"
-            || line.starts_with("c ")
-            || line.starts_with("c\t")
-            || line.starts_with("s ")
-            || line.starts_with("o ")
-        {
-            continue;
-        }
-        let body = if line == "v" {
-            saw_v_line = true;
-            ""
-        } else if let Some(rest) = line.strip_prefix('v').filter(|r| r.starts_with(char::is_whitespace)) {
-            saw_v_line = true;
-            rest
-        } else {
-            line
-        };
-        let mut saw_zero = false;
-        for tok in body.split_whitespace() {
-            if saw_zero {
-                return Err(format!("linea {line_no}: token inesperado tras '0': '{tok}'"));
-            }
-            if tok == "0" {
-                saw_zero = true;
-                continue;
-            }
-            let Some((var, val)) = parse_model_literal(tok) else {
-                return Err(format!("linea {line_no}: token de modelo no valido '{tok}'"));
-            };
-            let slot = var as usize;
-            if slot >= assignments.len() {
-                assignments.resize(slot + 1, None);
-            }
-            if let Some(prev) = assignments[slot] {
-                if prev != val {
-                    return Err(format!("linea {line_no}: asignacion contradictoria para la variable x{var}"));
-                }
-            } else {
-                assignments[slot] = Some(val);
-            }
-            count += 1;
-        }
-    }
-
-    if problem_vars > 0 && count == 0 && !saw_v_line {
+    let (literals, saw_v_line) = solver::parse_model_literals(text)?;
+    if problem_vars > 0 && literals.is_empty() && !saw_v_line {
         return Err("el fichero de modelo no contiene ninguna asignacion".into());
     }
-    Ok(assignments.into_iter().map(|v| v.unwrap_or(false)).collect())
+    let max_var = literals
+        .iter()
+        .map(|lit| lit.unsigned_abs())
+        .max()
+        .unwrap_or(0)
+        .max(problem_vars);
+    let mut assignments = vec![false; max_var as usize + 1];
+    for lit in literals {
+        assignments[lit.unsigned_abs() as usize] = lit > 0;
+    }
+    Ok(assignments)
 }
 
 fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport, String> {

@@ -229,16 +229,24 @@ pub fn solve_hybrid_parallel_with_progress(
 // con las cláusulas que añaden las capas previas, y un modelo suyo se comprueba abajo como
 // cualquier otro.
 pub fn solve_hybrid_parallel_with_filter(
-    formula: &[Clause], config: HybridConfig, mut swarm: cdcl::SwarmConfig,
+    formula: &[Clause], config: HybridConfig, swarm: cdcl::SwarmConfig,
     progress: Option<&cdcl::SwarmProgress>, filter: Option<cdcl::CubeFilter<'_>>,
+) -> ParallelHybridReport {
+    solve_hybrid_parallel_with_filter_hint(formula, config, swarm, &[], progress, filter)
+}
+
+pub(crate) fn solve_hybrid_parallel_with_filter_hint(
+    formula: &[Clause], config: HybridConfig, mut swarm: cdcl::SwarmConfig,
+    hint: &[i32], progress: Option<&cdcl::SwarmProgress>, filter: Option<cdcl::CubeFilter<'_>>,
 ) -> ParallelHybridReport {
     use std::time::Instant;
     swarm.reignition = cdcl::ReignitionConfig {
         interval: config.reignition_interval, oracle: config.oracle,
     };
     let prepared = preprocess(formula, config, None, progress.map(|observer| &observer.stop));
+    let mapped_hint = prepared.closure.map_hint(hint);
     let start = Instant::now();
-    let (model, swarm) = cdcl::solve_swarm_with_filter(&prepared.formula, swarm, progress, filter);
+    let (model, swarm) = cdcl::solve_swarm_with_filter_hint(&prepared.formula, swarm, &mapped_hint, progress, filter);
     let conquer_ms = start.elapsed().as_secs_f64() * 1000.0;
     let model = restrict(model, formula, &prepared.closure);
     if let Some(model) = &model { assert!(verify_model(formula, model)); }
@@ -249,8 +257,16 @@ pub fn solve_hybrid_parallel_with_filter(
 // Como `solve_hybrid_parallel_with_filter`, dejando en `proof` la traza de las capas previas y de
 // todos los workers. Un resultado UNSAT termina con la cláusula vacía.
 pub fn solve_hybrid_parallel_with_proof(
-    formula: &[Clause], config: HybridConfig, mut swarm: cdcl::SwarmConfig,
+    formula: &[Clause], config: HybridConfig, swarm: cdcl::SwarmConfig,
     progress: Option<&cdcl::SwarmProgress>, filter: Option<cdcl::CubeFilter<'_>>,
+    proof: &mut (dyn proof::ProofLog + Send),
+) -> ParallelHybridReport {
+    solve_hybrid_parallel_with_proof_hint(formula, config, swarm, &[], progress, filter, proof)
+}
+
+pub(crate) fn solve_hybrid_parallel_with_proof_hint(
+    formula: &[Clause], config: HybridConfig, mut swarm: cdcl::SwarmConfig,
+    hint: &[i32], progress: Option<&cdcl::SwarmProgress>, filter: Option<cdcl::CubeFilter<'_>>,
     proof: &mut (dyn proof::ProofLog + Send),
 ) -> ParallelHybridReport {
     use std::time::Instant;
@@ -260,11 +276,12 @@ pub fn solve_hybrid_parallel_with_proof(
     let prepared = preprocess(
         formula, config, Some(&mut *proof as &mut dyn proof::ProofLog), progress.map(|observer| &observer.stop),
     );
+    let mapped_hint = prepared.closure.map_hint(hint);
     let start = Instant::now();
     let (model, swarm) = if prepared.refuted() {
         (None, cdcl::SwarmStats::default())
     } else {
-        cdcl::solve_swarm_with_proof(&prepared.formula, swarm, progress, filter, proof)
+        cdcl::solve_swarm_with_proof_hint(&prepared.formula, swarm, &mapped_hint, progress, filter, proof)
     };
     if formula.iter().any(Vec::is_empty) {
         proof.input_refuted();
@@ -278,8 +295,16 @@ pub fn solve_hybrid_parallel_with_proof(
 
 // GPU y cubos duros se coordinan en el llamador; la ruta estática sigue intacta.
 pub fn solve_hybrid_parallel_with_recubing(
+    formula: &[Clause], config: HybridConfig, swarm: cdcl::SwarmConfig,
+    recube: cdcl::RecubeConfig, progress: Option<&cdcl::SwarmProgress>,
+    filter: Option<cdcl::CubeFilter<'_>>,
+) -> ParallelHybridReport {
+    solve_hybrid_parallel_with_recubing_hint(formula, config, swarm, recube, &[], progress, filter)
+}
+
+pub(crate) fn solve_hybrid_parallel_with_recubing_hint(
     formula: &[Clause], config: HybridConfig, mut swarm: cdcl::SwarmConfig,
-    mut recube: cdcl::RecubeConfig, progress: Option<&cdcl::SwarmProgress>,
+    mut recube: cdcl::RecubeConfig, hint: &[i32], progress: Option<&cdcl::SwarmProgress>,
     filter: Option<cdcl::CubeFilter<'_>>,
 ) -> ParallelHybridReport {
     use std::time::Instant;
@@ -290,9 +315,10 @@ pub fn solve_hybrid_parallel_with_recubing(
         formula.iter().flatten().map(|literal| literal.unsigned_abs()).max().unwrap_or(0),
     );
     let prepared = preprocess(formula, config, None, progress.map(|observer| &observer.stop));
+    let mapped_hint = prepared.closure.map_hint(hint);
     let start = Instant::now();
-    let (model, swarm) = cdcl::solve_swarm_with_recubing(
-        &prepared.formula, swarm, recube, progress, filter,
+    let (model, swarm) = cdcl::solve_swarm_with_recubing_hint(
+        &prepared.formula, swarm, recube, &mapped_hint, progress, filter,
     );
     let conquer_ms = start.elapsed().as_secs_f64() * 1000.0;
     let model = restrict(model, formula, &prepared.closure);
@@ -333,11 +359,19 @@ pub fn solve_hybrid_with_proof(
 // El mismo recorrido, con traza o sin ella, y un observador que lee los contadores y puede
 // pedir la parada por `progress.stop`.
 pub fn solve_hybrid_observed(
-    formula: &[Clause], config: HybridConfig, mut proof: Option<&mut (dyn proof::ProofLog + '_)>,
+    formula: &[Clause], config: HybridConfig, proof: Option<&mut (dyn proof::ProofLog + '_)>,
+    progress: Option<&cdcl::SwarmProgress>,
+) -> HybridReport {
+    solve_hybrid_observed_with_hint(formula, config, &[], proof, progress)
+}
+
+pub(crate) fn solve_hybrid_observed_with_hint(
+    formula: &[Clause], config: HybridConfig, hint: &[i32], mut proof: Option<&mut (dyn proof::ProofLog + '_)>,
     progress: Option<&cdcl::SwarmProgress>,
 ) -> HybridReport {
     use std::time::Instant;
     let prepared = preprocess(formula, config, proof.as_deref_mut(), progress.map(|observer| &observer.stop));
+    let mapped_hint = prepared.closure.map_hint(hint);
     let start = Instant::now();
     // El oráculo vive dentro del CDCL y solo escribe fases; su modelo se verifica aquí.
     let feedback = cdcl::ReignitionConfig {
@@ -347,8 +381,8 @@ pub fn solve_hybrid_observed(
         // La derivación de la contradicción ya cerró la traza con la cláusula vacía.
         (None, SolveStats { conflicts: 1, ..SolveStats::default() }, false)
     } else {
-        cdcl::solve_cdcl_observed_with_domain(
-            &prepared.formula, Some(formula), feedback, proof.as_deref_mut(), progress,
+        cdcl::solve_cdcl_observed_with_domain_and_hint(
+            &prepared.formula, Some(formula), feedback, &mapped_hint, proof.as_deref_mut(), progress,
         )
     };
     if let Some(proof) = proof.filter(|_| formula.iter().any(Vec::is_empty)) {
