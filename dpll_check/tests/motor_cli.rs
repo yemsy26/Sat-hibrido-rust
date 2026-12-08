@@ -936,3 +936,277 @@ fn labeled_unsat_core_remains_certified_by_veripb_for_cnf_and_opb() {
     assert!(opb_line.contains("\"core_labels\":[\"techo\",\"suelo\"]"), "{opb_line}");
     assert!(opb_line.contains("\"core_minimal\":true"), "{opb_line}");
 }
+
+#[test]
+fn wbo_soft_constraints_optimum_cost_soft_violated_and_check_consistency() {
+    let scratch = Scratch::new("b3_wbo");
+
+    // 1. WBO con objetivo `min:`, cabecera `soft: 6 ;`, duras (`>=`, `=`), blandas `[peso]` y `[]` y `* @label`.
+    let wbo_text = concat!(
+        "* WBO completo con objetivo base, cabecera soft: y etiquetas\n",
+        "min: +2 x1 +1 x2 ;\n",
+        "soft: 6 ;\n",
+        "[5] +1 ~x1 >= 1 ;\n",
+        "* @label cobertura_dura\n",
+        "+1 x1 +1 x2 >= 1 ;\n",
+        "+1 x3 = 1 ;\n",
+        "* @label pref_barata\n",
+        "[3] +1 ~x2 >= 1 ;\n",
+        "* @label pref_default\n",
+        "[] +1 x1 +1 x2 >= 2 ;\n",
+        "* @label pref_eq\n",
+        "[4] +1 x2 +1 x3 = 1 ;\n",
+    );
+    let wbo_path = scratch.file("plan.wbo", wbo_text);
+    let wbo_model = scratch.path("plan.modelo");
+    let solve_out = motor(&["solve", &wbo_path, "--no-verify", "--model", &wbo_model, "--json"]);
+    let (stdout, stderr) = text(&solve_out);
+    assert_eq!(solve_out.status.code(), Some(30), "{stdout}\n{stderr}");
+    assert!(stdout.contains("\"schema\":1"), "{stdout}");
+    assert!(stdout.contains("\"status\":\"OPTIMUM\""), "{stdout}");
+    assert!(stdout.contains("\"model\":[1,-2,3]"), "aux vars no deben filtrarse al modelo: {stdout}");
+    assert!(stdout.contains("\"cost\":13"), "{stdout}");
+    assert!(stdout.contains("\"lower_bound\":13"), "{stdout}");
+    let expected_soft = "[{\"index\":1,\"weight\":5,\"label\":null},{\"index\":3,\"weight\":6,\"label\":\"pref_default\"}]";
+    assert!(stdout.contains(&format!("\"soft_violated\":{expected_soft}")), "{stdout}");
+
+    // Consistencia con `motor check` sobre el modelo optimo generado.
+    let chk_ok = motor(&["check", &wbo_path, &wbo_model, "--json"]);
+    let (chk_out, chk_err) = text(&chk_ok);
+    assert_eq!(chk_ok.status.code(), Some(0), "{chk_out}\n{chk_err}");
+    assert_eq!(
+        chk_out.trim(),
+        format!("{{\"schema\":1,\"ok\":true,\"cost\":13,\"violated\":[],\"violated_total\":0,\"soft_violated\":{expected_soft}}}")
+    );
+
+    // Modelo que incumple una restriccion dura -> `check` devuelve rc=1, ok=false, pero coste con penalizaciones blandas.
+    let bad_model = scratch.file("bad.modelo", "v -x1 -x2 x3\n");
+    let chk_bad = motor(&["check", &wbo_path, &bad_model, "--json"]);
+    let (bad_out, bad_err) = text(&chk_bad);
+    assert_eq!(chk_bad.status.code(), Some(1), "{bad_out}\n{bad_err}");
+    assert_eq!(
+        bad_out.trim(),
+        concat!(
+            "{\"schema\":1,\"ok\":false,\"cost\":6,\"violated\":[",
+            "{\"index\":1,\"label\":\"cobertura_dura\",\"value\":0,\"op\":\">=\",\"bound\":1}",
+            "],\"violated_total\":1,\"soft_violated\":[",
+            "{\"index\":3,\"weight\":6,\"label\":\"pref_default\"}",
+            "]}"
+        )
+    );
+
+    // 2. WBO sin `min:` en el que todas las blandas se satisfacen -> cost:0, soft_violated:[].
+    let zero_wbo = scratch.file(
+        "cero.opb",
+        concat!(
+            "soft: ;\n",
+            "+1 x1 +1 x2 >= 1 ;\n",
+            "* @label sin_violar\n",
+            "[7] +1 x1 >= 1 ;\n",
+        ),
+    );
+    let zero_model = scratch.path("cero.modelo");
+    let zero_out = motor(&["solve", &zero_wbo, "--no-verify", "--model", &zero_model, "--json"]);
+    let zero_line = text(&zero_out).0;
+    assert_eq!(zero_out.status.code(), Some(30), "{zero_line}");
+    assert!(zero_line.contains("\"cost\":0"), "{zero_line}");
+    assert!(zero_line.contains("\"lower_bound\":0"), "{zero_line}");
+    assert!(zero_line.contains("\"soft_violated\":[]"), "{zero_line}");
+    let chk_zero = motor(&["check", &zero_wbo, &zero_model, "--json"]);
+    assert_eq!(chk_zero.status.code(), Some(0));
+    assert_eq!(
+        text(&chk_zero).0.trim(),
+        "{\"schema\":1,\"ok\":true,\"cost\":0,\"violated\":[],\"violated_total\":0,\"soft_violated\":[]}"
+    );
+
+    // 3. WBO con restricciones duras contradictorias pese a tener reglas blandas -> rc=20 y `--core` en las duras.
+    let unsat_wbo = scratch.file(
+        "unsat.wbo",
+        concat!(
+            "* @label techo_duro\n",
+            "+1 x1 +1 x2 <= 1 ;\n",
+            "* @label relleno_duro\n",
+            "+1 x3 >= 1 ;\n",
+            "* @label suelo_duro\n",
+            "+1 x1 +1 x2 >= 2 ;\n",
+            "* @label blanda_irrel\n",
+            "[10] +1 ~x3 >= 1 ;\n",
+        ),
+    );
+    let unsat_out = motor(&["solve", &unsat_wbo, "--no-verify", "--core", "--json"]);
+    let (unsat_line, unsat_err) = text(&unsat_out);
+    assert_eq!(unsat_out.status.code(), Some(20), "{unsat_line}\n{unsat_err}");
+    assert!(unsat_line.contains("\"status\":\"UNSAT\""), "{unsat_line}");
+    assert!(unsat_line.contains("\"soft_violated\":null"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core\":[1,3]"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_labels\":[\"techo_duro\",\"suelo_duro\"]"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_minimal\":true"), "{unsat_line}");
+}
+
+#[test]
+fn wcnf_maxsat2022_and_legacy_optimum_unsat_core_and_check() {
+    let scratch = Scratch::new("b3_wcnf");
+
+    // 1. WCNF estilo MaxSAT 2022 (sin cabecera `p wcnf`, `h ... 0` y `<peso> ... 0`) con `c @label`.
+    let wcnf_text = concat!(
+        "c MaxSAT 2022 sin cabecera p wcnf\n",
+        "h 1 2 0\n",
+        "h -1 -2 0\n",
+        "4 -1 0\n",
+        "c @label costo_x2\n",
+        "9 -2 0\n",
+        "c @label extra_x3\n",
+        "2 3 0\n",
+        "5 -3 0\n",
+    );
+    let wcnf_path = scratch.file("maxsat2022.wcnf", wcnf_text);
+    let wcnf_model = scratch.path("maxsat2022.modelo");
+    let out = motor(&["solve", &wcnf_path, "--no-verify", "--model", &wcnf_model, "--json"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(30), "{stdout}\n{stderr}");
+    assert!(stdout.contains("\"schema\":1"), "{stdout}");
+    assert!(stdout.contains("\"status\":\"OPTIMUM\""), "{stdout}");
+    assert!(stdout.contains("\"model\":[1,-2,-3]"), "{stdout}");
+    assert!(stdout.contains("\"cost\":6"), "{stdout}");
+    assert!(stdout.contains("\"lower_bound\":6"), "{stdout}");
+    let expected_soft = "[{\"index\":1,\"weight\":4,\"label\":null},{\"index\":3,\"weight\":2,\"label\":\"extra_x3\"}]";
+    assert!(stdout.contains(&format!("\"soft_violated\":{expected_soft}")), "{stdout}");
+
+    // El modelo escrito para .wcnf usa formato DIMACS `v ... 0`.
+    let model_text = std::fs::read_to_string(&wcnf_model).unwrap();
+    assert_eq!(model_text.trim(), "v 1 -2 -3 0");
+
+    // `motor check` coincide exactamente en coste y soft_violated.
+    let chk_ok = motor(&["check", &wcnf_path, &wcnf_model, "--json"]);
+    let (chk_out, chk_err) = text(&chk_ok);
+    assert_eq!(chk_ok.status.code(), Some(0), "{chk_out}\n{chk_err}");
+    assert_eq!(
+        chk_out.trim(),
+        format!("{{\"schema\":1,\"ok\":true,\"cost\":6,\"violated\":[],\"violated_total\":0,\"soft_violated\":{expected_soft}}}")
+    );
+
+    // Modelo que viola una clausula dura en WCNF -> rc=1, ok=false, coste blando sigue calculado.
+    let bad_wcnf_model = scratch.file("bad_wcnf.modelo", "v 1 2 -3 0\n");
+    let chk_bad = motor(&["check", &wcnf_path, &bad_wcnf_model, "--json"]);
+    let (bad_out, bad_err) = text(&chk_bad);
+    assert_eq!(chk_bad.status.code(), Some(1), "{bad_out}\n{bad_err}");
+    assert!(bad_out.contains("\"ok\":false"), "{bad_out}");
+    assert!(bad_out.contains("\"cost\":15"), "{bad_out}");
+    assert!(bad_out.contains("\"violated_total\":1"), "{bad_out}");
+
+    // 2. WCNF clasico `p wcnf <vars> <clauses> <top>` auto-detectado incluso con extension `.cnf`.
+    let legacy_path = scratch.file(
+        "legacy_wcnf.cnf",
+        concat!(
+            "p wcnf 2 4 100\n",
+            "100 1 2 0\n",
+            "c @label pref_neg1\n",
+            "3 -1 0\n",
+            "c @label pref_neg2\n",
+            "7 -2 0\n",
+            "100 -1 -2 0\n",
+        ),
+    );
+    let legacy_out = motor(&["solve", &legacy_path, "--no-verify", "--json"]);
+    let legacy_line = text(&legacy_out).0;
+    assert_eq!(legacy_out.status.code(), Some(30), "{legacy_line}");
+    assert!(legacy_line.contains("\"cost\":3"), "{legacy_line}");
+    assert!(legacy_line.contains("\"lower_bound\":3"), "{legacy_line}");
+    assert!(
+        legacy_line.contains("\"soft_violated\":[{\"index\":1,\"weight\":3,\"label\":\"pref_neg1\"}]"),
+        "{legacy_line}"
+    );
+
+    // 3. WCNF con clausulas duras contradictorias -> rc=20 y `--core` solo sobre duras.
+    let unsat_wcnf = scratch.file(
+        "unsat.wcnf",
+        concat!(
+            "c @label dura_a\n",
+            "h 1 0\n",
+            "c @label ruido_duro\n",
+            "h 2 3 0\n",
+            "c @label dura_b\n",
+            "h -1 0\n",
+            "c @label blanda_ignorable\n",
+            "50 -2 0\n",
+        ),
+    );
+    let unsat_out = motor(&["solve", &unsat_wcnf, "--no-verify", "--core", "--json"]);
+    let (unsat_line, unsat_err) = text(&unsat_out);
+    assert_eq!(unsat_out.status.code(), Some(20), "{unsat_line}\n{unsat_err}");
+    assert!(unsat_line.contains("\"status\":\"UNSAT\""), "{unsat_line}");
+    assert!(unsat_line.contains("\"soft_violated\":null"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core\":[1,3]"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_labels\":[\"dura_a\",\"dura_b\"]"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_minimal\":true"), "{unsat_line}");
+}
+
+#[test]
+#[ignore = "requiere veripb"]
+fn wbo_and_wcnf_optimum_and_unsat_are_certified_by_veripb() {
+    let scratch = Scratch::new("b3_veripb");
+
+    // 1. WBO optimo certificado por VeriPB.
+    let wbo_opt = scratch.file(
+        "opt.wbo",
+        concat!(
+            "min: +2 x1 +1 x2 ;\n",
+            "soft: 6 ;\n",
+            "[5] +1 ~x1 >= 1 ;\n",
+            "+1 x1 +1 x2 >= 1 ;\n",
+            "+1 x3 = 1 ;\n",
+            "* @label pref_barata\n",
+            "[3] +1 ~x2 >= 1 ;\n",
+            "* @label pref_default\n",
+            "[] +1 x1 +1 x2 >= 2 ;\n",
+        ),
+    );
+    let out_wbo = motor(&["solve", &wbo_opt, "--json"]);
+    let (wbo_line, wbo_err) = text(&out_wbo);
+    assert_eq!(out_wbo.status.code(), Some(30), "{wbo_line}\n{wbo_err}");
+    assert!(wbo_line.contains("\"proof_checked\":true"), "{wbo_line}");
+    assert!(wbo_line.contains("\"cost\":10"), "{wbo_line}");
+
+    // 2. WCNF MaxSAT 2022 optimo certificado por VeriPB.
+    let wcnf_opt = scratch.file(
+        "opt.wcnf",
+        concat!(
+            "h 1 2 0\n",
+            "h -1 -2 0\n",
+            "4 -1 0\n",
+            "c @label costo_x2\n",
+            "9 -2 0\n",
+            "c @label extra_x3\n",
+            "2 3 0\n",
+            "5 -3 0\n",
+        ),
+    );
+    let out_wcnf = motor(&["solve", &wcnf_opt, "--json"]);
+    let (wcnf_line, wcnf_err) = text(&out_wcnf);
+    assert_eq!(out_wcnf.status.code(), Some(30), "{wcnf_line}\n{wcnf_err}");
+    assert!(wcnf_line.contains("\"proof_checked\":true"), "{wcnf_line}");
+    assert!(wcnf_line.contains("\"cost\":6"), "{wcnf_line}");
+    assert!(
+        wcnf_line.contains("\"soft_violated\":[{\"index\":1,\"weight\":4,\"label\":null},{\"index\":3,\"weight\":2,\"label\":\"extra_x3\"}]"),
+        "{wcnf_line}"
+    );
+
+    // 3. WCNF UNSAT en duras certificado por VeriPB con `--core`.
+    let wcnf_unsat = scratch.file(
+        "unsat.wcnf",
+        concat!(
+            "c @label dura_1\n",
+            "h 1 0\n",
+            "c @label dura_2\n",
+            "h -1 0\n",
+            "c @label blanda\n",
+            "10 2 0\n",
+        ),
+    );
+    let out_unsat = motor(&["solve", &wcnf_unsat, "--core", "--json"]);
+    let (unsat_line, unsat_err) = text(&out_unsat);
+    assert_eq!(out_unsat.status.code(), Some(20), "{unsat_line}\n{unsat_err}");
+    assert!(unsat_line.contains("\"proof_checked\":true"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_labels\":[\"dura_1\",\"dura_2\"]"), "{unsat_line}");
+    assert!(unsat_line.contains("\"core_minimal\":true"), "{unsat_line}");
+}

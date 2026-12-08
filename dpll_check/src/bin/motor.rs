@@ -58,7 +58,7 @@
 
 use motor_core::dimacs::{self, Formula};
 use motor_core::opb;
-use motor_core::solver::{self, json_string, Event, Extras, Halt, Problem, Stats, Status, JSON_SCHEMA_VERSION};
+use motor_core::solver::{self, json_string, Event, Extras, Halt, Problem, SoftViolation, Stats, Status, JSON_SCHEMA_VERSION};
 use motor_core::verifier;
 use motor_core::{gen_erdos, gen_ramsey, gpu_dispatcher, hybrid, ramsey_bench, ramsey_symmetry, symmetry_breaker, trace_bridge};
 use hybrid::cdcl::{CubeFilter, SwarmConfig, SwarmProgress};
@@ -71,10 +71,10 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = concat!("motor ", env!("CARGO_PKG_VERSION"));
 const CHECK_MAX_VIOLATED: usize = 100;
-const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb> [opciones]\n  motor check <problema.cnf|problema.opb> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
-const HELP: &str = "motor - Solver SAT/PB con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb> [opciones]\n  motor check <problema.cnf|problema.opb> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
-const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
-const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones de <problema> y evalua su coste objetivo en `.opb`.\nAsocia etiquetas previas `c @label <nombre>` (.cnf) o `* @label <nombre>` (.opb).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones (ok: true)\n  1   Modelo legible que incumple al menos una restriccion (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
+const USAGE: &str = "Uso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n  motor --help | --version";
+const HELP: &str = "motor - Solver SAT/PB/MaxSAT con certificacion VeriPB 3.0\n\nUso:\n  motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n  motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]\n  motor k43 [opciones]\n  motor bench [opciones]\n  motor trace <formula.cnf> [opciones]\n  motor --header\n\nOpciones globales:\n  -h, --help          Muestra esta ayuda y sale con codigo 0\n  -V, --version       Muestra la version del binario y sale con codigo 0\n\nEjecuta `motor <subcomando> --help` para ver las opciones de cada subcomando.";
+const SOLVE_HELP: &str = "Uso: motor solve <formula.cnf|problema.opb|problema.wbo|problema.wcnf> [opciones]\n\nOpciones:\n  --no-verify           Acepta UNSAT/OPTIMUM sin certificado VeriPB\n  --json                Emite una sola linea JSON con \"schema\":1\n  --model F             Escribe el modelo encontrado en F\n  --core                Extrae un nucleo insatisfacible reducido si es UNSAT\n  --timeout S           Limite de tiempo en segundos (codigo 124)\n  --seed S              Semilla determinista\n  --proof F.pbp[.zst]   Conserva la traza VeriPB 3.0\n  --proof-cap-gib G     Tope de la traza en GiB\n  --cnf F               En .opb/.wbo/.wcnf, conserva la CNF traducida\n  --workers K           Enjambre de K hilos\n  --cubes C             Cubos por hilo del enjambre\n  --no-share            Enjambre sin intercambio de clausulas\n  --no-symmetry         Desactiva ruptura de simetrias\n  --no-parity           Desactiva capa de paridad\n  --no-congruence       Desactiva cierre por congruencia\n  --flips F             Flips por variable del oraculo\n  --interval I          Conflictos entre re-igniciones (0 apaga)\n  --heartbeat S         Linea de progreso en stderr cada S segundos\n  --csv ETIQUETA        Fila CSV en stdout (`motor --header` da cabecera)\n  --preprocess-only     Solo preprocesado (solo CNF)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida: 10 SAT, 20 UNSAT, 30 OPTIMUM, 124 TIMEOUT/parada, 1 error/rechazado.";
+const CHECK_HELP: &str = "Uso: motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]\n\nComprueba si <modelo> (DIMACS `v ... 0` o PB `v x1 -x2 ...`) satisface todas\nlas clausulas/restricciones duras de <problema> y evalua su coste objetivo\n(incluyendo penalizaciones de reglas blandas en WBO y WCNF).\nAsocia etiquetas previas `c @label <nombre>` (.cnf/.wcnf) o `* @label <nombre>` (.opb/.wbo).\n\nOpciones:\n  --json                Emite JSON: {\"schema\":1,\"ok\":bool,\"cost\":n|null,\"violated\":[...],\"violated_total\":n[,\"soft_violated\":[...]]}\n                        (\"violated\" limitado a 100 elementos; \"violated_total\" da el total real)\n  -h, --help            Muestra esta ayuda y sale con codigo 0\n  -V, --version         Muestra la version y sale con codigo 0\n\nCodigos de salida:\n  0   Modelo valido que cumple todas las restricciones duras (ok: true)\n  1   Modelo legible que incumple al menos una restriccion dura (ok: false)\n  2   Error de argumentos, archivo inexistente o fallo de parseo";
 const GEN_HELP: &str = "Uso:\n  motor gen ramsey <N> [salida.cnf] [--cliques <S> <T>]\n  motor gen erdos <N> [salida.cnf] [--c <C>]";
 const TRACE_HELP: &str = "Uso: motor trace <formula.cnf> [--route compress|discard|check] [--out F] [--zstd N] [--threads T] [--ring-mib M]";
 const HEADER: &str = "label,mode,workers,cubes_per_worker,share,symmetry,parity,flips,interval,variables,clauses,status,total_ms,parse_ms,symmetry_generators,symmetry_clauses,symmetry_ms,parity_equations,parity_ms,search_ms,decisions,conflicts,restarts,deleted_clauses,reignitions,reignition_flips,reignition_ms,cubes_generated,cubes_started,cubes_unsat,cubes_cancelled,exports,imports,trace_bytes,trace_lines,trace_dominances,trace_deletions,trace_truncated";
@@ -179,7 +179,8 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
     if options.input.is_empty() {
         return Err(USAGE.into());
     }
-    if options.input.ends_with(".opb") {
+    let lower = options.input.to_ascii_lowercase();
+    if lower.ends_with(".opb") || lower.ends_with(".wbo") || lower.ends_with(".wcnf") {
         let refused = [
             ("--ramsey-symm", options.ramsey_symm.is_some()), ("--use-gpu", options.use_gpu),
             ("--recube-conflicts", options.recube.is_some()), ("--deep-trail", options.deep_trail.is_some()),
@@ -187,10 +188,10 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             ("--csv", options.csv.is_some()),
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, used)| *used) {
-            return Err(format!("Opcion no admitida con .opb: {flag}"));
+            return Err(format!("Opcion no admitida con .opb/.wbo/.wcnf: {flag}"));
         }
     } else if options.cnf.is_some() {
-        return Err("--cnf solo tiene sentido con un .opb".into());
+        return Err("--cnf solo tiene sentido con un .opb/.wbo/.wcnf".into());
     }
     if options.json && options.csv.is_some() {
         return Err("--json y --csv son dos salidas distintas: elige una".into());
@@ -593,11 +594,14 @@ fn run(options: Options) -> Result<i32, String> {
     if matches!(solution.halt, Some(Halt::Timeout | Halt::Cancelled)) {
         eprintln!("c limite de tiempo agotado");
     }
-    let line = solution.model.as_ref().map(|model| match formula {
-        Some(_) => format!("v {} 0", model.iter().map(i32::to_string).collect::<Vec<_>>().join(" ")),
-        None => format!("v {}", model.iter().map(|&literal| {
-            format!("{}x{}", if literal < 0 { "-" } else { "" }, literal.unsigned_abs())
-        }).collect::<Vec<_>>().join(" ")),
+    let line = solution.model.as_ref().map(|model| {
+        if problem.prefers_dimacs_model() {
+            format!("v {} 0", model.iter().map(i32::to_string).collect::<Vec<_>>().join(" "))
+        } else {
+            format!("v {}", model.iter().map(|&literal| {
+                format!("{}x{}", if literal < 0 { "-" } else { "" }, literal.unsigned_abs())
+            }).collect::<Vec<_>>().join(" "))
+        }
     });
     if let (Some(path), Some(line)) = (&options.model, &line) {
         std::fs::write(path, format!("{line}\n")).map_err(|error| format!("{path}: {error}"))?;
@@ -638,6 +642,7 @@ struct CheckReport {
     cost: Option<i128>,
     violated: Vec<CheckViolation>,
     violated_total: usize,
+    soft_violated: Option<Vec<SoftViolation>>,
 }
 
 impl CheckReport {
@@ -665,7 +670,26 @@ impl CheckReport {
                 item.index, item.value, item.op, item.bound,
             );
         }
-        let _ = write!(out, "],\"violated_total\":{}}}", self.violated_total);
+        let _ = write!(out, "],\"violated_total\":{}", self.violated_total);
+        if let Some(soft) = &self.soft_violated {
+            out.push_str(",\"soft_violated\":[");
+            for (i, item) in soft.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let label = match &item.label {
+                    Some(text) => json_string(text),
+                    None => "null".to_owned(),
+                };
+                let _ = write!(
+                    out,
+                    "{{\"index\":{},\"weight\":{},\"label\":{label}}}",
+                    item.index, item.weight,
+                );
+            }
+            out.push(']');
+        }
+        out.push('}');
         out
     }
 }
@@ -758,16 +782,19 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
     let model_text = std::fs::read_to_string(model_path)
         .map_err(|e| format!("{}: {e}", model_path.display()))?;
 
-    let is_opb = problem_path.extension().is_some_and(|ext| ext == "opb");
-    if is_opb {
-        let checked = opb::parse_checked(&problem_text)
+    let ext = problem_path.extension().and_then(|e| e.to_str());
+    let is_opb_or_wbo = ext.is_some_and(|e| e.eq_ignore_ascii_case("opb") || e.eq_ignore_ascii_case("wbo"));
+    let is_wcnf = !is_opb_or_wbo
+        && (ext.is_some_and(|e| e.eq_ignore_ascii_case("wcnf")) || dimacs::looks_like_wcnf(&problem_text));
+    if is_opb_or_wbo {
+        let wbo = opb::parse_wbo(&problem_text)
             .map_err(|e| format!("{}: {e}", problem_path.display()))?;
-        let model = parse_model_text(&model_text, checked.variables)
+        let model = parse_model_text(&model_text, wbo.variables)
             .map_err(|e| format!("{}: {e}", model_path.display()))?;
-        let cost = checked.objective.as_deref().map(|obj| opb::evaluate(obj, &model));
+        let base_cost = wbo.objective.as_deref().map(|obj| opb::evaluate(obj, &model));
         let mut violated = Vec::new();
         let mut violated_total = 0usize;
-        for c in &checked.constraints {
+        for c in &wbo.hard {
             let val = opb::evaluate(&c.terms, &model);
             let bound = i128::from(c.bound);
             if !c.relation.satisfied(val, bound) {
@@ -783,11 +810,79 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
                 }
             }
         }
+        let (cost, soft_violated) = if wbo.has_soft {
+            let mut soft_penalty: i128 = 0;
+            let mut soft_bad = Vec::new();
+            for s in &wbo.soft {
+                let val = opb::evaluate(&s.terms, &model);
+                if !s.relation.satisfied(val, i128::from(s.bound)) {
+                    soft_penalty += i128::from(s.weight);
+                    soft_bad.push(SoftViolation {
+                        index: s.index,
+                        weight: s.weight,
+                        label: s.label.clone(),
+                    });
+                }
+            }
+            (Some(base_cost.unwrap_or(0) + soft_penalty), Some(soft_bad))
+        } else {
+            (base_cost, None)
+        };
         Ok(CheckReport {
             ok: violated_total == 0,
             cost,
             violated,
             violated_total,
+            soft_violated,
+        })
+    } else if is_wcnf {
+        let wcnf = dimacs::parse_wcnf(&problem_text)
+            .map_err(|e| format!("{}: {e}", problem_path.display()))?;
+        let model = parse_model_text(&model_text, wcnf.variables)
+            .map_err(|e| format!("{}: {e}", model_path.display()))?;
+        let mut violated = Vec::new();
+        let mut violated_total = 0usize;
+        for (idx, clause) in wcnf.hard.iter().enumerate() {
+            let sat_lits: i128 = clause
+                .literals
+                .iter()
+                .filter(|&&lit| model.get(lit.unsigned_abs() as usize).copied().unwrap_or(false) == (lit > 0))
+                .count() as i128;
+            if sat_lits < 1 {
+                violated_total += 1;
+                if violated.len() < CHECK_MAX_VIOLATED {
+                    violated.push(CheckViolation {
+                        index: idx + 1,
+                        label: clause.label.clone(),
+                        value: sat_lits,
+                        op: ">=",
+                        bound: 1,
+                    });
+                }
+            }
+        }
+        let mut soft_penalty: i128 = 0;
+        let mut soft_bad = Vec::new();
+        for s in &wcnf.soft {
+            let satisfied = s
+                .literals
+                .iter()
+                .any(|&lit| model.get(lit.unsigned_abs() as usize).copied().unwrap_or(false) == (lit > 0));
+            if !satisfied {
+                soft_penalty += i128::from(s.weight);
+                soft_bad.push(SoftViolation {
+                    index: s.index,
+                    weight: s.weight,
+                    label: s.label.clone(),
+                });
+            }
+        }
+        Ok(CheckReport {
+            ok: violated_total == 0,
+            cost: Some(soft_penalty),
+            violated,
+            violated_total,
+            soft_violated: Some(soft_bad),
         })
     } else {
         let (vars, clauses) = dimacs::parse_dimacs_labeled(&problem_text)
@@ -820,6 +915,7 @@ fn evaluate_check(problem_path: &Path, model_path: &Path) -> Result<CheckReport,
             cost: None,
             violated,
             violated_total,
+            soft_violated: None,
         })
     }
 }
@@ -852,7 +948,7 @@ fn run_check(arguments: &[String]) -> i32 {
         }
     }
     if positional.len() != 2 {
-        return fail("Uso: motor check <problema.cnf|problema.opb> <modelo> [--json]".into());
+        return fail("Uso: motor check <problema.cnf|problema.opb|problema.wbo|problema.wcnf> <modelo> [--json]".into());
     }
 
     let report = match evaluate_check(Path::new(positional[0]), Path::new(positional[1])) {
@@ -863,14 +959,18 @@ fn run_check(arguments: &[String]) -> i32 {
     if json {
         println!("{}", report.to_json());
     } else if report.ok {
-        match report.cost {
-            Some(cost) => println!("OK cost={cost}"),
-            None => println!("OK"),
+        match (report.cost, &report.soft_violated) {
+            (Some(cost), Some(soft)) => println!("OK cost={cost} soft_violated={}", soft.len()),
+            (Some(cost), None) => println!("OK cost={cost}"),
+            (None, _) => println!("OK"),
         }
     } else {
-        match report.cost {
-            Some(cost) => println!("FAIL violated_total={} cost={cost}", report.violated_total),
-            None => println!("FAIL violated_total={}", report.violated_total),
+        match (report.cost, &report.soft_violated) {
+            (Some(cost), Some(soft)) => {
+                println!("FAIL violated_total={} cost={cost} soft_violated={}", report.violated_total, soft.len());
+            }
+            (Some(cost), None) => println!("FAIL violated_total={} cost={cost}", report.violated_total),
+            (None, _) => println!("FAIL violated_total={}", report.violated_total),
         }
         for v in &report.violated {
             match &v.label {

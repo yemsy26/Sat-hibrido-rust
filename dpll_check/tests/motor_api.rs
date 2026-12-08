@@ -435,6 +435,66 @@ fn core_labels_and_core_minimal_respect_sticky_labels_and_budget_exhaustion() {
 }
 
 #[test]
+fn wbo_and_wcnf_api_compute_exact_cost_soft_violated_and_hide_aux_vars() {
+    use motor_core::solver::SoftViolation;
+
+    // 1. CNF/OPB planos sin blandas -> soft_violated == None ("soft_violated":null).
+    let plain = solve(&Problem::dimacs("p cnf 2 1\n1 2 0\n").unwrap(), &unchecked()).unwrap();
+    assert_eq!(plain.soft_violated, None);
+    assert!(plain.to_json().contains("\"soft_violated\":null"));
+
+    // 2. WBO con blandas `[peso]` y `soft:` + etiqueta persistente: variables auxiliares ocultas.
+    let wbo = Problem::wbo(concat!(
+        "soft: 5 ;\n",
+        "+1 x1 +1 x2 >= 1 ;\n",
+        "* @label penal_x1\n",
+        "[8] +1 ~x1 >= 1 ;\n",
+        "* @label penal_x2\n",
+        "[] +1 ~x2 >= 1 ;\n",
+    ))
+    .unwrap();
+    assert_eq!(wbo.variables(), 2);
+    let sol_wbo = solve(&wbo, &unchecked()).unwrap();
+    assert_eq!(sol_wbo.status, Status::Optimum);
+    assert_eq!(sol_wbo.cost, Some(5));
+    assert_eq!(sol_wbo.lower_bound, Some(5));
+    assert_eq!(sol_wbo.model, Some(vec![-1, 2]));
+    assert_eq!(
+        sol_wbo.soft_violated,
+        Some(vec![SoftViolation {
+            index: 2,
+            weight: 5,
+            label: Some("penal_x2".into()),
+        }])
+    );
+
+    // 3. WCNF MaxSAT 2022 con clausula vacia blanda y tautologia blanda.
+    let wcnf = Problem::wcnf(concat!(
+        "h 1 0\n",
+        "c @label tautologia\n",
+        "99 1 -1 0\n",
+        "c @label siempre_rota\n",
+        "7 0\n",
+        "c @label pref_neg1\n",
+        "4 -1 0\n",
+    ))
+    .unwrap();
+    assert_eq!(wcnf.variables(), 1);
+    let sol_wcnf = solve(&wcnf, &unchecked()).unwrap();
+    assert_eq!(sol_wcnf.status, Status::Optimum);
+    assert_eq!(sol_wcnf.cost, Some(11));
+    assert!(sol_wcnf.lower_bound.unwrap() <= sol_wcnf.cost.unwrap());
+    assert_eq!(sol_wcnf.model, Some(vec![1]));
+    assert_eq!(
+        sol_wcnf.soft_violated,
+        Some(vec![
+            SoftViolation { index: 2, weight: 7, label: Some("siempre_rota".into()) },
+            SoftViolation { index: 3, weight: 4, label: Some("pref_neg1".into()) },
+        ])
+    );
+}
+
+#[test]
 #[ignore = "requiere veripb"]
 fn a_formula_in_memory_comes_out_certified() {
     let problem = Problem::dimacs("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n").unwrap();

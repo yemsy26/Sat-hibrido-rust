@@ -67,6 +67,29 @@ pub struct CheckedProblem {
     pub constraints: Vec<RawConstraint>,
 }
 
+/// Restriccion blanda con peso en formato WBO (`[<peso>] <restriccion> ;`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoftConstraint {
+    /// Indice 1-based entre las restricciones blandas.
+    pub index: usize,
+    pub weight: i64,
+    pub label: Option<String>,
+    pub terms: Vec<(i64, i32)>,
+    pub relation: Relation,
+    pub bound: i64,
+}
+
+/// Problema OPB/WBO completo con restricciones duras originales y reglas blandas con peso.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WboProblem {
+    pub variables: u32,
+    pub objective: Option<Vec<(i64, i32)>>,
+    pub hard: Vec<RawConstraint>,
+    pub soft: Vec<SoftConstraint>,
+    /// `true` si aparecio la cabecera `soft:` o al menos una restriccion blanda `[peso]`.
+    pub has_soft: bool,
+}
+
 fn parse_opb_label_directive(raw_line: &str) -> Option<Option<String>> {
     let body = raw_line.trim_start().strip_prefix('*')?.trim();
     let rest = body.strip_prefix("@label")?;
@@ -375,14 +398,16 @@ pub fn parse_with_labels(text: &str) -> Result<(Problem, Vec<Option<String>>), S
     Ok((problem, labels))
 }
 
-/// Parsea un fichero `.opb` conservando cada restriccion original (`>=`, `<=`, `=`), su indice
-/// 1-based y la etiqueta persistente `* @label <nombre>` activa, aplicando las mismas reglas de
-/// validacion que [`parse`].
-pub fn parse_checked(text: &str) -> Result<CheckedProblem, String> {
-    let mut problem = CheckedProblem::default();
+/// Parsea un fichero `.opb` o `.wbo` conservando restricciones duras originales (`>=`, `<=`, `=`),
+/// restricciones blandas con peso (`[<peso>] <restriccion> ;` y cabecera opcional `soft: [<peso>] ;`)
+/// y las etiquetas persistentes `* @label <nombre>`.
+pub fn parse_wbo(text: &str) -> Result<WboProblem, String> {
+    let mut problem = WboProblem::default();
     let statements = tokenize_opb_statements(text)?;
-
+    let mut default_soft_weight: Option<i64> = None;
+    let mut saw_soft_header = false;
     let mut constraint_no = 0usize;
+
     for (stmt, label) in statements {
         let (first_tok, first_line) = stmt[0];
         if first_tok == "max:" || first_tok.starts_with("max:") {
@@ -410,10 +435,147 @@ pub fn parse_checked(text: &str) -> Result<CheckedProblem, String> {
             problem.objective = Some(parse_terms(&obj_tokens, "objetivo min:", &mut problem.variables)?);
             continue;
         }
+        if let Some(after_soft) = first_tok.strip_prefix("soft:") {
+            if saw_soft_header {
+                return Err(format_ctx(
+                    first_line,
+                    "cabecera soft:",
+                    "mas de una declaracion 'soft:'",
+                    "deja una sola cabecera 'soft: [<peso>] ;' en el archivo",
+                ));
+            }
+            saw_soft_header = true;
+            problem.has_soft = true;
+            let mut rest_tokens: Vec<(&str, usize)> = Vec::new();
+            if !after_soft.is_empty() {
+                rest_tokens.push((after_soft, first_line));
+            }
+            rest_tokens.extend_from_slice(&stmt[1..]);
+            if rest_tokens.len() > 1 {
+                return Err(format_ctx(
+                    rest_tokens[1].1,
+                    "cabecera soft:",
+                    "demasiados tokens en la declaracion 'soft:'",
+                    "usa 'soft: ;' o 'soft: <peso_entero_positivo> ;'",
+                ));
+            }
+            if let Some(&(w_tok, w_line)) = rest_tokens.first() {
+                let w: i64 = w_tok.parse().map_err(|_| {
+                    format_ctx(
+                        w_line,
+                        "cabecera soft:",
+                        &format!("peso blando por defecto no valido '{w_tok}'"),
+                        "usa un entero positivo en 'soft: <peso> ;'",
+                    )
+                })?;
+                if w <= 0 {
+                    return Err(format_ctx(
+                        w_line,
+                        "cabecera soft:",
+                        &format!("el peso blando por defecto debe ser > 0 (recibido {w})"),
+                        "usa un entero estrictamente positivo en 'soft: <peso> ;'",
+                    ));
+                }
+                default_soft_weight = Some(w);
+            }
+            continue;
+        }
+
+        // Detectar prefijo de restriccion blanda `[<peso>]` (o `[ <peso> ]`, `[<peso>]+1 ...`, o `[]` con peso por defecto).
+        let mut owned_body: Vec<(&str, usize)> = Vec::new();
+        let (soft_weight, body_slice): (Option<i64>, &[(&str, usize)]) = if first_tok.starts_with('[') {
+            problem.has_soft = true;
+            let (raw_inner, rest_start, after_bracket): (String, usize, Option<&str>) =
+                if let Some(close_idx) = first_tok.find(']') {
+                    let inside = &first_tok[1..close_idx];
+                    let after = &first_tok[close_idx + 1..];
+                    (inside.to_owned(), 1, (!after.is_empty()).then_some(after))
+                } else {
+                    // Forma con espacios dentro de los corchetes: `[ 10 ] ...` o `[ 10]+1 ...`
+                    let close_pos = stmt
+                        .iter()
+                        .position(|&(t, _)| t.contains(']'))
+                        .ok_or_else(|| {
+                            format_ctx(
+                                first_line,
+                                "restriccion blanda",
+                                "corchete '[' sin cierre ']'",
+                                "cierra el peso blando con ']' (ej. '[10] +1 x1 >= 1 ;')",
+                            )
+                        })?;
+                    let mut inner = String::new();
+                    let mut trailing: Option<&str> = None;
+                    for (idx, &(tok, _)) in stmt[..=close_pos].iter().enumerate() {
+                        let part = if idx == 0 {
+                            tok.strip_prefix('[').unwrap_or(tok)
+                        } else {
+                            tok
+                        };
+                        let part = if idx == close_pos {
+                            let (before, after) = part.split_once(']').unwrap_or((part, ""));
+                            if !after.is_empty() {
+                                trailing = Some(after);
+                            }
+                            before
+                        } else {
+                            part
+                        };
+                        if !part.is_empty() {
+                            if !inner.is_empty() {
+                                inner.push(' ');
+                            }
+                            inner.push_str(part);
+                        }
+                    }
+                    (inner, close_pos + 1, trailing)
+                };
+            let trimmed = raw_inner.trim();
+            let w = if trimmed.is_empty() {
+                default_soft_weight.ok_or_else(|| {
+                    format_ctx(
+                        first_line,
+                        "restriccion blanda",
+                        "falta peso dentro de '[]' y no hay cabecera 'soft: <peso> ;'",
+                        "escribe '[<peso>] <restriccion> ;' o declara 'soft: <peso> ;'",
+                    )
+                })?
+            } else {
+                let parsed: i64 = trimmed.parse().map_err(|_| {
+                    format_ctx(
+                        first_line,
+                        "restriccion blanda",
+                        &format!("peso blando no valido '{trimmed}'"),
+                        "usa un peso entero positivo entre corchetes (ej. '[10] +1 x1 >= 1 ;')",
+                    )
+                })?;
+                if parsed <= 0 {
+                    return Err(format_ctx(
+                        first_line,
+                        "restriccion blanda",
+                        &format!("el peso blando debe ser > 0 (recibido {parsed})"),
+                        "usa un peso entero estrictamente positivo (ej. '[10]')",
+                    ));
+                }
+                parsed
+            };
+            if let Some(after) = after_bracket {
+                owned_body.push((after, stmt[rest_start - 1].1));
+                owned_body.extend_from_slice(&stmt[rest_start..]);
+                (Some(w), owned_body.as_slice())
+            } else {
+                (Some(w), &stmt[rest_start..])
+            }
+        } else {
+            (None, stmt.as_slice())
+        };
 
         constraint_no += 1;
-        let section = format!("restriccion #{constraint_no}");
-        let [left @ .., (relation_tok, rel_line), (degree_str, deg_line)] = stmt.as_slice() else {
+        let section = if soft_weight.is_some() {
+            format!("restriccion blanda #{}", problem.soft.len() + 1)
+        } else {
+            format!("restriccion #{constraint_no}")
+        };
+        let [left @ .., (relation_tok, rel_line), (degree_str, deg_line)] = body_slice else {
             return Err(format_ctx(
                 first_line,
                 &section,
@@ -467,15 +629,159 @@ pub fn parse_checked(text: &str) -> Result<CheckedProblem, String> {
                 ));
             }
         };
-        problem.constraints.push(RawConstraint {
-            index: constraint_no,
-            label,
-            terms,
-            relation,
-            bound,
-        });
+
+        if let Some(weight) = soft_weight {
+            let index = problem.soft.len() + 1;
+            problem.soft.push(SoftConstraint {
+                index,
+                weight,
+                label,
+                terms,
+                relation,
+                bound,
+            });
+        } else {
+            let index = problem.hard.len() + 1;
+            problem.hard.push(RawConstraint {
+                index,
+                label,
+                terms,
+                relation,
+                bound,
+            });
+        }
     }
     Ok(problem)
+}
+
+/// Deficit maximo `max(0, degree - min_lhs(terms))` de una restriccion `sum c_i l_i >= degree`
+/// para relajarla exactamente con `+M * r >= degree` (si `M == 0`, es tautologica).
+fn max_deficit_ge(terms: &[(i64, i32)], degree: i64) -> Result<i64, String> {
+    let mut min_lhs: i128 = 0;
+    for &(c, _) in terms {
+        if c < 0 {
+            min_lhs = min_lhs.saturating_add(i128::from(c));
+        }
+    }
+    let deficit = i128::from(degree).saturating_sub(min_lhs);
+    if deficit <= 0 {
+        return Ok(0);
+    }
+    i64::try_from(deficit).map_err(|_| {
+        "restriccion blanda con deficit maximo fuera de rango i64 al construir penalizacion".into()
+    })
+}
+
+fn flip_terms_checked(terms: &[(i64, i32)], bound: i64) -> Result<(Vec<(i64, i32)>, i64), String> {
+    let flipped: Result<Vec<(i64, i32)>, String> = terms
+        .iter()
+        .map(|&(a, l)| {
+            a.checked_neg()
+                .map(|na| (na, l))
+                .ok_or_else(|| "coeficiente fuera de rango al negar (i64::MIN)".to_string())
+        })
+        .collect();
+    let neg_bound = bound
+        .checked_neg()
+        .ok_or_else(|| "termino independiente fuera de rango al negar (i64::MIN)".to_string())?;
+    Ok((flipped?, neg_bound))
+}
+
+/// Compila un [`WboProblem`] a un [`Problem`] OPB estandar (`>=`), colocando primero todas las
+/// restricciones duras (devolviendo sus etiquetas 1-a-1 y su recuento `hard_count`) y luego
+/// relajando cada restriccion blanda no tautologica con una variable auxiliar `r_k` de peso `w_k`
+/// sumada al objetivo `min:`.
+pub fn compile_wbo_to_pb(wbo: &WboProblem) -> Result<(Problem, Vec<Option<String>>, usize), String> {
+    let mut pb = Problem {
+        variables: wbo.variables,
+        objective: wbo.objective.clone(),
+        constraints: Vec::with_capacity(wbo.hard.len() + wbo.soft.len()),
+    };
+    let mut hard_labels: Vec<Option<String>> = Vec::with_capacity(wbo.hard.len());
+
+    for c in &wbo.hard {
+        match c.relation {
+            Relation::Ge => {
+                pb.constraints.push(Constraint { terms: c.terms.clone(), degree: c.bound });
+                hard_labels.push(c.label.clone());
+            }
+            Relation::Le => {
+                let (terms, degree) = flip_terms_checked(&c.terms, c.bound)?;
+                pb.constraints.push(Constraint { terms, degree });
+                hard_labels.push(c.label.clone());
+            }
+            Relation::Eq => {
+                pb.constraints.push(Constraint { terms: c.terms.clone(), degree: c.bound });
+                hard_labels.push(c.label.clone());
+                let (terms, degree) = flip_terms_checked(&c.terms, c.bound)?;
+                pb.constraints.push(Constraint { terms, degree });
+                hard_labels.push(c.label.clone());
+            }
+        }
+    }
+    let hard_count = pb.constraints.len();
+
+    if wbo.has_soft && !wbo.soft.is_empty() {
+        let mut obj = pb.objective.take().unwrap_or_default();
+        for s in &wbo.soft {
+            let mut relaxed_rows: Vec<(Vec<(i64, i32)>, i64, i64)> = Vec::new();
+            match s.relation {
+                Relation::Ge => {
+                    let m = max_deficit_ge(&s.terms, s.bound)?;
+                    if m > 0 {
+                        relaxed_rows.push((s.terms.clone(), s.bound, m));
+                    }
+                }
+                Relation::Le => {
+                    let (terms, degree) = flip_terms_checked(&s.terms, s.bound)?;
+                    let m = max_deficit_ge(&terms, degree)?;
+                    if m > 0 {
+                        relaxed_rows.push((terms, degree, m));
+                    }
+                }
+                Relation::Eq => {
+                    let m_ge = max_deficit_ge(&s.terms, s.bound)?;
+                    if m_ge > 0 {
+                        relaxed_rows.push((s.terms.clone(), s.bound, m_ge));
+                    }
+                    let (neg_terms, neg_deg) = flip_terms_checked(&s.terms, s.bound)?;
+                    let m_le = max_deficit_ge(&neg_terms, neg_deg)?;
+                    if m_le > 0 {
+                        relaxed_rows.push((neg_terms, neg_deg, m_le));
+                    }
+                }
+            }
+            if relaxed_rows.is_empty() {
+                continue;
+            }
+            pb.variables = pb
+                .variables
+                .checked_add(1)
+                .ok_or_else(|| "demasiadas variables al codificar restricciones blandas".to_string())?;
+            let aux_lit = i32::try_from(pb.variables)
+                .map_err(|_| "demasiadas variables al codificar restricciones blandas".to_string())?;
+            for (mut terms, degree, big_m) in relaxed_rows {
+                terms.push((big_m, aux_lit));
+                pb.constraints.push(Constraint { terms, degree });
+            }
+            obj.push((s.weight, aux_lit));
+        }
+        pb.objective = (!obj.is_empty()).then_some(obj);
+    }
+
+    Ok((pb, hard_labels, hard_count))
+}
+
+/// Parsea un fichero `.opb` conservando cada restriccion original (`>=`, `<=`, `=`), su indice
+/// 1-based y la etiqueta persistente `* @label <nombre>` activa, aplicando las mismas reglas de
+/// validacion que [`parse`].
+pub fn parse_checked(text: &str) -> Result<CheckedProblem, String> {
+    let wbo = parse_wbo(text)?;
+    Ok(CheckedProblem {
+        variables: wbo.variables,
+        objective: wbo.objective,
+        constraints: wbo.hard,
+    })
 }
 
 fn value(model: &[bool], literal: i32) -> bool {

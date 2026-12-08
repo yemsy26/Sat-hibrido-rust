@@ -21,7 +21,7 @@
 //! traductor queda dentro de lo que hay que creer.
 //!
 //! Se pueden lanzar varias resoluciones a la vez, cada una con sus hilos y sus ficheros.
-use crate::dimacs::{parse_dimacs_labeled, write_dimacs, Formula};
+use crate::dimacs::{looks_like_wcnf, parse_dimacs_labeled, parse_wcnf, write_dimacs, Formula};
 use crate::hybrid::cdcl::{CoreProbeResult, CubeFilter, IncrementalCoreSolver, RecubeConfig, SwarmConfig, SwarmProgress};
 use crate::hybrid::proof::PbProof;
 use crate::hybrid::{self, verify_model, HybridConfig, CongruenceStats, ParityStats, SolveStats, SymmetryStats};
@@ -97,6 +97,92 @@ impl StopToken {
     }
 }
 
+/// Regla blanda incumplida por el modelo encontrado (WBO / WCNF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoftViolation {
+    /// Indice 1-based entre las reglas blandas del problema.
+    pub index: usize,
+    pub weight: i64,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum SoftCheck {
+    Pb {
+        terms: Vec<(i64, i32)>,
+        relation: opb::Relation,
+        bound: i64,
+    },
+    Clause(Vec<i32>),
+}
+
+#[derive(Clone, Debug)]
+struct SoftRule {
+    index: usize,
+    weight: i64,
+    label: Option<String>,
+    check: SoftCheck,
+}
+
+#[derive(Clone, Debug)]
+struct SoftContext {
+    user_variables: u32,
+    hard_constraints: usize,
+    base_objective: Option<Vec<(i64, i32)>>,
+    rules: Vec<SoftRule>,
+    dimacs_model: bool,
+}
+
+impl SoftContext {
+    fn evaluate(&self, model: &[bool]) -> (i128, Vec<SoftViolation>) {
+        let mut total_cost = self
+            .base_objective
+            .as_deref()
+            .map_or(0_i128, |obj| opb::evaluate(obj, model));
+        let mut violated = Vec::new();
+        for rule in &self.rules {
+            let satisfied = match &rule.check {
+                SoftCheck::Pb { terms, relation, bound } => {
+                    relation.satisfied(opb::evaluate(terms, model), i128::from(*bound))
+                }
+                SoftCheck::Clause(lits) => lits.iter().any(|&lit| {
+                    model.get(lit.unsigned_abs() as usize).copied().unwrap_or(false) == (lit > 0)
+                }),
+            };
+            if !satisfied {
+                total_cost += i128::from(rule.weight);
+                violated.push(SoftViolation {
+                    index: rule.index,
+                    weight: rule.weight,
+                    label: rule.label.clone(),
+                });
+            }
+        }
+        (total_cost, violated)
+    }
+}
+
+fn normalize_clause_lits(lits: &[i32]) -> Option<Vec<i32>> {
+    if lits.len() <= 1 {
+        return Some(lits.to_vec());
+    }
+    let mut sorted = lits.to_vec();
+    sorted.sort_unstable_by_key(|&l| (l.unsigned_abs(), l < 0));
+    let mut out = Vec::with_capacity(sorted.len());
+    for lit in sorted {
+        if let Some(&prev) = out.last() {
+            if prev == lit {
+                continue;
+            }
+            if prev == -lit {
+                return None;
+            }
+        }
+        out.push(lit);
+    }
+    Some(out)
+}
+
 #[derive(Clone, Debug)]
 enum Instance {
     Cnf(Formula),
@@ -107,8 +193,10 @@ enum Instance {
 #[derive(Clone, Debug)]
 pub struct Problem {
     instance: Instance,
-    // Etiquetas `@label` por clausula o restriccion (1-a-1 cuando se lee desde texto/fichero).
+    // Etiquetas `@label` por clausula o restriccion dura (1-a-1 cuando se lee desde texto/fichero).
     labels: Vec<Option<String>>,
+    // Metadatos de reglas blandas (WBO / WCNF) cuando el problema contiene restricciones con peso.
+    soft: Option<SoftContext>,
     // VeriPB lee el fichero original, no una copia escrita por este programa.
     file: Option<PathBuf>,
 }
@@ -118,7 +206,7 @@ impl Problem {
         if let Some(&bad) = formula.iter().flatten().find(|&&literal| literal == 0 || literal == i32::MIN) {
             return Err(SolveError::Input(format!("Literal no valido: {bad}")));
         }
-        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), file: None })
+        Ok(Self { instance: Instance::Cnf(formula), labels: Vec::new(), soft: None, file: None })
     }
     /// Restricciones lineales y objetivo opcional.
     pub fn pb(problem: opb::Problem) -> Result<Self, SolveError> {
@@ -129,7 +217,7 @@ impl Problem {
                 return Err(SolveError::Input(format!("Literal {literal} fuera de las {} variables", problem.variables)));
             }
         }
-        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), file: None })
+        Ok(Self { instance: Instance::Pb(problem), labels: Vec::new(), soft: None, file: None })
     }
     /// Texto en formato DIMACS CNF (con soporte de etiquetas `c @label <nombre>`).
     pub fn dimacs(text: &str) -> Result<Self, SolveError> {
@@ -144,24 +232,116 @@ impl Problem {
         problem.labels = labels;
         Ok(problem)
     }
-    /// Texto en formato OPB (con soporte de etiquetas `* @label <nombre>`).
+    /// Texto en formato OPB o WBO extendido (con `* @label <nombre>`, `[<peso>] ... ;` y `soft: [<peso>] ;`).
     pub fn opb(text: &str) -> Result<Self, SolveError> {
-        let (pb, labels) = opb::parse_with_labels(text).map_err(SolveError::Input)?;
+        let wbo = opb::parse_wbo(text).map_err(SolveError::Input)?;
+        let (pb, hard_labels, hard_constraints) = opb::compile_wbo_to_pb(&wbo).map_err(SolveError::Input)?;
         let mut problem = Self::pb(pb)?;
-        problem.labels = labels;
+        problem.labels = hard_labels;
+        if wbo.has_soft {
+            let rules = wbo
+                .soft
+                .into_iter()
+                .map(|s| SoftRule {
+                    index: s.index,
+                    weight: s.weight,
+                    label: s.label,
+                    check: SoftCheck::Pb {
+                        terms: s.terms,
+                        relation: s.relation,
+                        bound: s.bound,
+                    },
+                })
+                .collect();
+            problem.soft = Some(SoftContext {
+                user_variables: wbo.variables,
+                hard_constraints,
+                base_objective: wbo.objective,
+                rules,
+                dimacs_model: false,
+            });
+        }
         Ok(problem)
     }
-    /// Lee un fichero: OPB si termina en `.opb`, DIMACS en cualquier otro caso.
+    /// Alias explicito de [`Self::opb`] para formato WBO con restricciones blandas con peso.
+    pub fn wbo(text: &str) -> Result<Self, SolveError> {
+        Self::opb(text)
+    }
+    /// Texto en formato WCNF (MaxSAT 2022 `h ... 0` / `<peso> ... 0` o `p wcnf ... [<top>]`),
+    /// con soporte de etiquetas `c @label <nombre>`.
+    pub fn wcnf(text: &str) -> Result<Self, SolveError> {
+        let wcnf = parse_wcnf(text).map_err(SolveError::Input)?;
+        let mut pb = opb::Problem {
+            variables: wcnf.variables,
+            objective: None,
+            constraints: Vec::with_capacity(wcnf.hard.len() + wcnf.soft.len()),
+        };
+        let mut hard_labels: Vec<Option<String>> = Vec::with_capacity(wcnf.hard.len());
+        for clause in &wcnf.hard {
+            match normalize_clause_lits(&clause.literals) {
+                None => pb.constraints.push(opb::Constraint { terms: Vec::new(), degree: 0 }),
+                Some(norm) => pb.constraints.push(opb::Constraint {
+                    terms: norm.into_iter().map(|l| (1, l)).collect(),
+                    degree: 1,
+                }),
+            }
+            hard_labels.push(clause.label.clone());
+        }
+        let hard_constraints = pb.constraints.len();
+
+        let mut obj: Vec<(i64, i32)> = Vec::new();
+        let mut rules: Vec<SoftRule> = Vec::with_capacity(wcnf.soft.len());
+        for soft in wcnf.soft {
+            if let Some(norm) = normalize_clause_lits(&soft.literals) {
+                pb.variables = pb
+                    .variables
+                    .checked_add(1)
+                    .ok_or_else(|| SolveError::Input("demasiadas variables al codificar clausulas blandas WCNF".into()))?;
+                let aux_lit = i32::try_from(pb.variables)
+                    .map_err(|_| SolveError::Input("demasiadas variables al codificar clausulas blandas WCNF".into()))?;
+                let mut terms: Vec<(i64, i32)> = norm.into_iter().map(|l| (1, l)).collect();
+                terms.push((1, aux_lit));
+                pb.constraints.push(opb::Constraint { terms, degree: 1 });
+                obj.push((soft.weight, aux_lit));
+            }
+            rules.push(SoftRule {
+                index: soft.index,
+                weight: soft.weight,
+                label: soft.label,
+                check: SoftCheck::Clause(soft.literals),
+            });
+        }
+        pb.objective = (!obj.is_empty()).then_some(obj);
+
+        let mut problem = Self::pb(pb)?;
+        problem.labels = hard_labels;
+        problem.soft = Some(SoftContext {
+            user_variables: wcnf.variables,
+            hard_constraints,
+            base_objective: None,
+            rules,
+            dimacs_model: true,
+        });
+        Ok(problem)
+    }
+    /// Lee un fichero: OPB/WBO si termina en `.opb` o `.wbo`, WCNF si termina en `.wcnf` o tiene
+    /// formato MaxSAT 2022 (`h ... 0` / `p wcnf`), y DIMACS CNF en cualquier otro caso.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, SolveError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(at_path(path))?;
-        let opb = path.extension().is_some_and(|extension| extension == "opb");
-        let parsed = if opb { Self::opb(&text) } else { Self::dimacs(&text) };
+        let ext = path.extension().and_then(|e| e.to_str());
+        let parsed = if ext.is_some_and(|e| e.eq_ignore_ascii_case("opb") || e.eq_ignore_ascii_case("wbo")) {
+            Self::opb(&text)
+        } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("wcnf")) || looks_like_wcnf(&text) {
+            Self::wcnf(&text)
+        } else {
+            Self::dimacs(&text)
+        };
         let mut problem = parsed.map_err(|error| SolveError::Input(format!("{}: {error}", path.display())))?;
         problem.file = Some(path.to_owned());
         Ok(problem)
     }
-    /// Las clausulas, si el problema es CNF.
+    /// Las clausulas, si el problema es CNF puro.
     pub fn formula(&self) -> Option<&Formula> {
         match &self.instance {
             Instance::Cnf(formula) => Some(formula),
@@ -169,6 +349,9 @@ impl Problem {
         }
     }
     pub fn variables(&self) -> u32 {
+        if let Some(soft) = &self.soft {
+            return soft.user_variables;
+        }
         match &self.instance {
             Instance::Cnf(formula) => last_variable(formula),
             Instance::Pb(problem) => problem.variables,
@@ -176,10 +359,17 @@ impl Problem {
     }
     /// Clausulas o restricciones.
     pub fn constraints(&self) -> usize {
+        if let Some(soft) = &self.soft {
+            return soft.hard_constraints + soft.rules.len();
+        }
         match &self.instance {
             Instance::Cnf(formula) => formula.len(),
             Instance::Pb(problem) => problem.constraints.len(),
         }
+    }
+    /// `true` para instancias DIMACS (`.cnf` o `.wcnf`) cuyo formato de salida natural es `v 1 -2 0`.
+    pub fn prefers_dimacs_model(&self) -> bool {
+        matches!(self.instance, Instance::Cnf(_)) || self.soft.as_ref().is_some_and(|s| s.dimacs_model)
     }
 }
 
@@ -362,6 +552,8 @@ pub struct Solution {
     pub core_labels: Option<Vec<String>>,
     /// `true` unicamente cuando se completo la comprobacion de minimidad por inclusion del `unsat_core`.
     pub core_minimal: bool,
+    /// Reglas blandas incumplidas por el modelo (WBO / WCNF), o `None` si no hay reglas blandas o modelo.
+    pub soft_violated: Option<Vec<SoftViolation>>,
     /// El modelo se evaluo contra el problema.
     pub model_checked: bool,
     /// VeriPB acepto la prueba de UNSAT o de optimalidad.
@@ -435,11 +627,33 @@ impl Solution {
             }
             _ => "null".to_owned(),
         };
+        let soft_violated = match &self.soft_violated {
+            Some(items) => {
+                let mut buf = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        buf.push(',');
+                    }
+                    let label = match &item.label {
+                        Some(text) => json_string(text),
+                        None => "null".to_owned(),
+                    };
+                    let _ = write!(
+                        buf,
+                        "{{\"index\":{},\"weight\":{},\"label\":{label}}}",
+                        item.index, item.weight,
+                    );
+                }
+                buf.push(']');
+                buf
+            }
+            None => "null".to_owned(),
+        };
         let stats = &self.stats;
         let lns_first_ms = stats.lns_first_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.3}"));
         let _ = write!(
             out,
-            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
+            ",\"model_checked\":{},\"proof_checked\":{},\"reason\":{reason},\"schema\":{},\"detail\":{detail},\"proof\":{proof},\"lower_bound\":{lower_bound},\"core\":{core},\"core_labels\":{core_labels},\"core_minimal\":{},\"soft_violated\":{soft_violated},\"elapsed_ms\":{:.3},\"stats\":{{\"variables\":{},\"clauses\":{},\"passes\":{},\"conflicts\":{},\"decisions\":{},\"restarts\":{},\"symmetry_generators\":{},\"parity_equations\":{},\"congruence_equivalences\":{},\"congruence_units\":{},\"cubes_generated\":{},\"cubes_unsat\":{},\"trace_bytes\":{},\"trace_truncated\":{},\"lns_iters\":{},\"lns_improved\":{},\"lns_sub_unsat\":{},\"lns_sub_budget\":{},\"lns_first_ms\":{lns_first_ms}}}}}",
             self.model_checked, self.proof_checked, JSON_SCHEMA_VERSION, self.core_minimal, self.elapsed.as_secs_f64() * 1000.0,
             stats.variables, stats.clauses, stats.passes, stats.search.conflicts, stats.search.decisions, stats.search.restarts,
             stats.symmetry.generators, stats.parity.equations, stats.congruence.equivalences, stats.congruence.units, stats.cubes_generated, stats.cubes_unsat, stats.trace_bytes, stats.trace_truncated,
@@ -605,7 +819,7 @@ impl Context<'_> {
         stats.trace_truncated = self.gauge.truncated.load(Ordering::Relaxed);
         Solution {
             status, model: None, cost: None, lower_bound: None, unsat_core: None, core_labels: None, core_minimal: false,
-            model_checked: false, proof_checked: false, halt,
+            soft_violated: None, model_checked: false, proof_checked: false, halt,
             proof: None, elapsed: self.started.elapsed(), stats,
         }
     }
@@ -661,7 +875,7 @@ fn run(problem: &Problem, options: &Options, mut extras: Extras<'_>) -> Result<S
         let result = match &problem.instance {
             Instance::Cnf(formula) => run_cnf(formula, &problem.labels, problem.file.as_deref(), &context, extras),
             Instance::Pb(instance) if extras.filter.is_none() && extras.recube.is_none() => {
-                run_pb(instance, &problem.labels, problem.file.as_deref(), &context)
+                run_pb(instance, &problem.labels, problem.soft.as_ref(), problem.file.as_deref(), &context)
             }
             Instance::Pb(_) => invalid("recubing y el prefiltro no admiten un .opb"),
         };
@@ -1391,23 +1605,79 @@ fn verify(cnf: &Path, trace: &Path, context: &Context<'_>) -> Result<Option<Halt
     })
 }
 
-fn signed(problem: &opb::Problem, model: &[bool]) -> Vec<i32> {
-    (1..=problem.variables as i32).map(|id| if model.get(id as usize).copied().unwrap_or(false) { id } else { -id }).collect()
+fn signed_vars(variables: u32, model: &[bool]) -> Vec<i32> {
+    (1..=variables as i32).map(|id| if model.get(id as usize).copied().unwrap_or(false) { id } else { -id }).collect()
+}
+
+struct BestPb {
+    model: Vec<i32>,
+    cost: i128,
+    pb_cost: i128,
+    soft_violated: Option<Vec<SoftViolation>>,
+}
+
+fn build_best_pb(
+    problem: &opb::Problem,
+    model: &[bool],
+    pb_cost: i128,
+    soft: Option<&SoftContext>,
+) -> BestPb {
+    let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables);
+    let projected = signed_vars(user_vars, model);
+    if let Some(sc) = soft {
+        let (exact_cost, violated) = sc.evaluate(model);
+        BestPb {
+            model: projected,
+            cost: exact_cost,
+            pb_cost,
+            soft_violated: Some(violated),
+        }
+    } else {
+        BestPb {
+            model: projected,
+            cost: pb_cost,
+            pb_cost,
+            soft_violated: None,
+        }
+    }
+}
+
+fn extract_pb_core_for_hard(
+    problem: &opb::Problem,
+    soft: Option<&SoftContext>,
+    context: &Context<'_>,
+) -> CoreExtraction {
+    if let Some(sc) = soft {
+        let hard_only = opb::Problem {
+            variables: sc.user_variables,
+            objective: None,
+            constraints: problem.constraints[..sc.hard_constraints].to_vec(),
+        };
+        extract_opb_core(&hard_only, context)
+    } else {
+        extract_opb_core(problem, context)
+    }
 }
 
 fn run_pb_cutting_planes(
     problem: &opb::Problem,
     labels: &[Option<String>],
+    soft: Option<&SoftContext>,
     file: Option<&Path>,
     context: &Context<'_>,
 ) -> Result<Solution, SolveError> {
     let options = context.options;
-    let mut stats = Stats { variables: problem.variables, clauses: problem.constraints.len(), ..Stats::default() };
+    let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables);
+    let visible_constraints = soft.map_or(problem.constraints.len(), |sc| sc.hard_constraints + sc.rules.len());
+    let mut stats = Stats { variables: user_vars, clauses: visible_constraints, ..Stats::default() };
     let wants_trace = context.certify || options.proof.is_some();
     let workspace = if wants_trace { Some(Workspace::create()?) } else { None };
     let compressed = options.proof.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "zst"));
     let trace = workspace.as_ref().map(|ws| ws.0.join(if compressed { "f.pbp.zst" } else { "f.pbp" }));
     let objective = problem.objective.is_some();
+    let has_cost = objective || soft.is_some();
+    // Cuando hay reglas blandas, VeriPB verifica la traduccion OPB estandar escrita en el workspace.
+    let pb_file = if soft.is_some() { None } else { file };
     let mut improved_cb = |cost: i128| {
         if let Some(handler) = &options.on_event {
             handler(&Event::Improved { cost });
@@ -1466,7 +1736,7 @@ fn run_pb_cutting_planes(
                 let halt = Halt::Rejected("el modelo no cumple las restricciones del fichero".into());
                 return Ok(context.finish(stats, Status::Unknown, Some(halt)));
             }
-            (Some((signed(problem, &model), 0)), false, false, None)
+            (Some(build_best_pb(problem, &model, 0, soft)), false, false, None)
         }
         CpOutcome::Unsat => (None, true, false, None),
         CpOutcome::Optimum { model, cost } => {
@@ -1474,55 +1744,54 @@ fn run_pb_cutting_planes(
                 let halt = Halt::Rejected("el modelo optimo no cumple las restricciones del fichero".into());
                 return Ok(context.finish(stats, Status::Unknown, Some(halt)));
             }
-            (Some((signed(problem, &model), cost)), true, false, Some(cost))
+            let built = build_best_pb(problem, &model, cost, soft);
+            let lb = built.cost;
+            (Some(built), true, false, Some(lb))
         }
         CpOutcome::Stopped { best, lower_bound } => {
-            let best_signed = best.and_then(|(m, c)| opb::satisfies(problem, &m).then(|| (signed(problem, &m), c)));
-            (best_signed, false, true, lower_bound)
+            let best_built = best.and_then(|(m, c)| opb::satisfies(problem, &m).then(|| build_best_pb(problem, &m, c, soft)));
+            (best_built, false, true, lower_bound)
         }
     };
-    let clamp_lb = |lb: Option<i128>, best: &Option<(Vec<i32>, i128)>| -> Option<i128> {
-        if !objective {
-            return None;
-        }
-        match (lb, best) {
-            (Some(l), Some((_, c))) => Some(l.min(*c)),
-            (l, _) => l,
+    let attach_best = |solution: &mut Solution, best: Option<BestPb>, lb: Option<i128>| {
+        solution.lower_bound = if has_cost {
+            match (lb, &best) {
+                (Some(l), Some(b)) => Some(l.min(b.cost)),
+                (l, _) => l,
+            }
+        } else {
+            None
+        };
+        if let Some(b) = best {
+            solution.model = Some(b.model);
+            solution.cost = has_cost.then_some(b.cost);
+            solution.soft_violated = b.soft_violated;
+            solution.model_checked = true;
         }
     };
     if stopped {
         let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(context.halt()));
-        solution.lower_bound = clamp_lb(stopped_lb.or(root_lb), &best);
-        if let Some((model, cost)) = best {
-            solution.model = Some(model);
-            solution.cost = objective.then_some(cost);
-            solution.model_checked = true;
-        }
+        attach_best(&mut solution, best, stopped_lb.or(root_lb));
         return Ok(solution);
     }
     if refuted && context.certify {
         if context.gauge.truncated.load(Ordering::Relaxed) {
             let halt = Halt::Rejected("la traza llego a su tope y no certifica nada; sube proof_cap (--proof-cap-gib)".into());
             let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
-            solution.lower_bound = clamp_lb(root_lb, &best);
-            if let Some((model, cost)) = best {
-                solution.model = Some(model);
-                solution.cost = objective.then_some(cost);
-                solution.model_checked = true;
-            }
+            attach_best(&mut solution, best, root_lb);
             return Ok(solution);
         }
         let workspace = workspace.as_ref().expect("workspace de certificacion");
         let trace = trace.as_deref().expect("traza de certificacion");
         let opb_copy = workspace.0.join("f.opb");
-        let opb_path = match file {
+        let opb_path = match pb_file {
             Some(path) => path,
             None => {
                 opb::write_opb(&opb_copy, problem).map_err(at_path(&opb_copy))?;
                 &opb_copy
             }
         };
-        let expected_opt = best.as_ref().map(|&(_, c)| c);
+        let expected_opt = best.as_ref().map(|b| b.pb_cost);
         match verifier::check_opb_proof(opb_path, trace, expected_opt, objective, Some(&context.progress.stop))
             .map_err(SolveError::Verifier)?
         {
@@ -1530,27 +1799,18 @@ fn run_pb_cutting_planes(
             ProofCheck::Rejected(reason) => {
                 let halt = Halt::Rejected(format!("VeriPB rechazo la prueba OPB ({reason})"));
                 let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
-                solution.lower_bound = clamp_lb(root_lb, &best);
-                if let Some((model, cost)) = best {
-                    solution.model = Some(model);
-                    solution.cost = objective.then_some(cost);
-                    solution.model_checked = true;
-                }
+                attach_best(&mut solution, best, root_lb);
                 return Ok(solution);
             }
             ProofCheck::Stopped => {
                 let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(context.halt()));
-                solution.lower_bound = clamp_lb(root_lb, &best);
-                if let Some((model, cost)) = best {
-                    solution.model = Some(model);
-                    solution.cost = objective.then_some(cost);
-                    solution.model_checked = true;
-                }
+                attach_best(&mut solution, best, root_lb);
                 return Ok(solution);
             }
         }
     }
-    let status = match (&best, refuted) {
+    let trivial_soft_optimum = best.is_some() && !refuted && soft.is_some() && !objective;
+    let status = match (&best, refuted || trivial_soft_optimum) {
         (None, _) => Status::Unsat,
         (Some(_), false) => Status::Sat,
         (Some(_), true) => Status::Optimum,
@@ -1561,13 +1821,14 @@ fn run_pb_cutting_planes(
         std::fs::copy(trace, kept).map_err(at_path(kept))?;
         solution.proof = Some(kept.clone());
     }
-    if let Some((model, cost)) = best {
-        solution.model = Some(model);
-        solution.cost = objective.then_some(cost);
-        solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
+    if let Some(b) = best {
+        solution.model = Some(b.model);
+        solution.cost = has_cost.then_some(b.cost);
+        solution.lower_bound = if status == Status::Optimum { Some(b.cost) } else { None };
+        solution.soft_violated = b.soft_violated;
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
-        apply_core_result(&mut solution, extract_opb_core(problem, context), labels);
+        apply_core_result(&mut solution, extract_pb_core_for_hard(problem, soft, context), labels);
         solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
@@ -1576,6 +1837,7 @@ fn run_pb_cutting_planes(
 fn run_pb(
     problem: &opb::Problem,
     labels: &[Option<String>],
+    soft: Option<&SoftContext>,
     file: Option<&Path>,
     context: &Context<'_>,
 ) -> Result<Solution, SolveError> {
@@ -1583,36 +1845,40 @@ fn run_pb(
     // Sin `--cnf`, resolvemos y certificamos OPB directamente con Planos de Corte + `veripb --opb`
     // (sin bit-blasting y sin el traductor CNF en la base de confianza).
     if options.cnf.is_none() {
-        return run_pb_cutting_planes(problem, labels, file, context);
+        return run_pb_cutting_planes(problem, labels, soft, file, context);
     }
-    let mut stats = Stats { variables: problem.variables, clauses: problem.constraints.len(), ..Stats::default() };
+    let user_vars = soft.map_or(problem.variables, |sc| sc.user_variables);
+    let visible_constraints = soft.map_or(problem.constraints.len(), |sc| sc.hard_constraints + sc.rules.len());
+    let mut stats = Stats { variables: user_vars, clauses: visible_constraints, ..Stats::default() };
     let workspace = Workspace::create()?;
     let cnf = workspace.0.join("f.cnf");
     let compressed = options.proof.as_ref().is_some_and(|path| path.extension().is_some_and(|extension| extension == "zst"));
     let trace = workspace.0.join(if compressed { "f.pbp.zst" } else { "f.pbp" });
     let wants_trace = context.certify || options.proof.is_some();
     let mut bound: Option<i128> = None;
-    let mut best: Option<(Vec<i32>, i128)> = None;
+    let mut best: Option<BestPb> = None;
     let root_lb = cutting_planes::objective_lower_bound(problem);
+    let objective = problem.objective.is_some();
+    let has_cost = objective || soft.is_some();
     // Una solucion comprobada sigue siendo valida; lo que puede faltar es probar que es optima.
-    let finish = |stats: Stats, best: Option<(Vec<i32>, i128)>, halt: Halt, objective: bool| {
+    let finish = |stats: Stats, best: Option<BestPb>, halt: Halt| {
         let mut solution = context.finish(stats, if best.is_some() { Status::Sat } else { Status::Unknown }, Some(halt));
-        solution.lower_bound = if objective {
+        solution.lower_bound = if has_cost {
             match (root_lb, &best) {
-                (Some(lb), Some((_, c))) => Some(lb.min(*c)),
+                (Some(lb), Some(b)) => Some(lb.min(b.cost)),
                 (lb, _) => lb,
             }
         } else {
             None
         };
-        if let Some((model, cost)) = best {
-            solution.model = Some(model);
-            solution.cost = objective.then_some(cost);
+        if let Some(b) = best {
+            solution.model = Some(b.model);
+            solution.cost = has_cost.then_some(b.cost);
+            solution.soft_violated = b.soft_violated;
             solution.model_checked = true;
         }
         solution
     };
-    let objective = problem.objective.is_some();
     let keep = |solution: &mut Solution| -> Result<(), SolveError> {
         if let Some(kept) = &options.cnf {
             std::fs::copy(&cnf, kept).map_err(at_path(kept))?;
@@ -1625,7 +1891,7 @@ fn run_pb(
     };
     let refuted = loop {
         if context.stopping() {
-            return Ok(finish(stats, best, context.halt(), objective));
+            return Ok(finish(stats, best, context.halt()));
         }
         let (formula, variables) = opb::encode(problem, bound).map_err(SolveError::Input)?;
         write_dimacs(&cnf, variables, &formula).map_err(at_path(&cnf))?;
@@ -1634,7 +1900,7 @@ fn run_pb(
         let searched = search(&formula, wants_trace.then_some(trace.as_path()), context, None, None, &mut stats)?;
         let Some(literals) = searched.model else {
             if searched.stopped {
-                return Ok(finish(stats, best, context.halt(), objective));
+                return Ok(finish(stats, best, context.halt()));
             }
             break true;
         };
@@ -1648,26 +1914,28 @@ fn run_pb(
             return Ok(context.finish(stats, Status::Unknown, Some(halt)));
         }
         let Some(cost_terms) = &problem.objective else {
-            best = Some((signed(problem, &model), 0));
+            best = Some(build_best_pb(problem, &model, 0, soft));
             break false;
         };
-        let cost = opb::evaluate(cost_terms, &model);
-        if bound.is_some_and(|bound| cost > bound) {
+        let pb_cost = opb::evaluate(cost_terms, &model);
+        if bound.is_some_and(|bound| pb_cost > bound) {
             let halt = Halt::Rejected("el modelo no mejora el coste exigido".into());
             return Ok(context.finish(stats, Status::Unknown, Some(halt)));
         }
+        let built = build_best_pb(problem, &model, pb_cost, soft);
         if let Some(handler) = &options.on_event {
-            handler(&Event::Improved { cost });
+            handler(&Event::Improved { cost: built.cost });
         }
-        bound = Some(cost - 1);
-        best = Some((signed(problem, &model), cost));
+        bound = Some(pb_cost.min(built.cost) - 1);
+        best = Some(built);
     };
     if refuted && context.certify {
         if let Some(halt) = verify(&cnf, &trace, context)? {
-            return Ok(finish(stats, best, halt, objective));
+            return Ok(finish(stats, best, halt));
         }
     }
-    let status = match (&best, refuted) {
+    let trivial_soft_optimum = best.is_some() && !refuted && soft.is_some() && !objective;
+    let status = match (&best, refuted || trivial_soft_optimum) {
         (None, _) => Status::Unsat,
         (Some(_), false) => Status::Sat,
         (Some(_), true) => Status::Optimum,
@@ -1675,13 +1943,14 @@ fn run_pb(
     let mut solution = context.finish(stats, status, None);
     solution.proof_checked = refuted && context.certify;
     keep(&mut solution)?;
-    if let Some((model, cost)) = best {
-        solution.model = Some(model);
-        solution.cost = objective.then_some(cost);
-        solution.lower_bound = if status == Status::Optimum { Some(cost) } else { None };
+    if let Some(b) = best {
+        solution.model = Some(b.model);
+        solution.cost = has_cost.then_some(b.cost);
+        solution.lower_bound = if status == Status::Optimum { Some(b.cost) } else { None };
+        solution.soft_violated = b.soft_violated;
         solution.model_checked = true;
     } else if status == Status::Unsat && options.core {
-        apply_core_result(&mut solution, extract_opb_core(problem, context), labels);
+        apply_core_result(&mut solution, extract_pb_core_for_hard(problem, soft, context), labels);
         solution.elapsed = context.started.elapsed();
     }
     Ok(solution)
